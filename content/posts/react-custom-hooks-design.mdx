@@ -1,0 +1,160 @@
+---
+title: "React: 커스텀 훅 설계 원칙"
+date: "2026-11-29"
+category: "react"
+excerpt: "커스텀 훅은 로직을 재사용하는 도구가 아니라 '상태를 가진 로직의 경계'를 정하는 도구입니다. 왜 상태가 공유되지 않는지, 반환값과 의존성 설계가 어떻게 리렌더링과 버그를 만드는지 내부 동작부터 짚어봅니다."
+tags: ["React", "Custom Hooks", "Hooks 설계", "리팩토링"]
+readingTime: 7
+---
+
+## 커스텀 훅이 존재하는 이유
+
+React 16.8 이전에 상태를 가진 로직을 재사용하는 방법은 HOC와 render props였습니다. 둘 다 **컴포넌트 트리를 감싸는 방식**이라 문제가 생겼습니다.
+
+1. **Wrapper hell** — 로직 하나를 붙일 때마다 트리가 한 겹씩 깊어진다
+2. **출처가 불분명한 props** — HOC가 주입한 prop이 어디서 왔는지 추적하기 어렵다
+3. **이름 충돌** — 두 HOC가 같은 prop 이름을 쓰면 조용히 덮어쓴다
+
+커스텀 훅은 이 문제를 "트리를 건드리지 않고, 함수 호출로 로직을 합성"하는 방식으로 풀었습니다. 여기서 핵심은 재사용이 아닙니다.
+
+> 커스텀 훅은 **상태와 이펙트를 묶은 로직에 이름을 붙이는 것**이다.
+
+재사용은 부산물이고, 본질은 컴포넌트에서 "어떻게(how)"를 걷어내고 "무엇(what)"만 남기는 경계 설정입니다.
+
+## 내부 동작 방식
+
+### 커스텀 훅은 React에게 존재하지 않는다
+
+React 런타임은 커스텀 훅이라는 개념을 모릅니다. `useState`, `useEffect` 같은 내장 훅만 압니다. 커스텀 훅은 단순히 **내장 훅을 호출하는 함수**이고, 호출한 컴포넌트의 Fiber에 훅이 그대로 쌓입니다.
+
+```
+function Cart() {
+  const user = useUser();        // 내부: useState + useEffect
+  const [open, setOpen] = useState(false);
+}
+
+// Fiber의 hook 연결 리스트
+// memoizedState: [useState(user)] → [useEffect] → [useState(open)]
+```
+
+훅은 Fiber 위의 **연결 리스트를 호출 순서대로** 읽습니다. 이름도 키도 없습니다. 그래서 조건문 안에서 훅을 호출하면 안 된다는 규칙이 생깁니다. 순서가 곧 식별자이기 때문입니다.
+
+### 호출할 때마다 독립된 상태가 생긴다
+
+흔한 오해가 여기서 시작됩니다. 커스텀 훅은 **로직을 공유하지, 상태를 공유하지 않습니다.**
+
+```tsx
+function A() { const { count } = useCounter(); }
+function B() { const { count } = useCounter(); }
+// A의 count와 B의 count는 완전히 별개
+```
+
+각 호출이 자기 컴포넌트 Fiber에 훅 슬롯을 따로 만들기 때문입니다. 상태를 공유하고 싶다면 Context, 외부 스토어(`useSyncExternalStore`) 같은 별도 수단이 필요합니다.
+
+### 훅을 쓰는 컴포넌트가 곧 리렌더링 단위다
+
+훅 내부에서 `setState`가 호출되면 **훅이 아니라 그 훅을 호출한 컴포넌트**가 리렌더링됩니다. 훅 안에 상태가 많을수록, 그 훅을 쓰는 컴포넌트는 불필요하게 자주 렌더링됩니다. 설계 시 "이 훅의 상태가 바뀌면 누가 다시 그려지는가"를 항상 같이 봐야 합니다.
+
+## 실제로 언제 쓰는가
+
+### 추출 기준: "같은 코드"가 아니라 "같은 이유로 바뀌는 코드"
+
+코드가 두 번 반복된다고 훅으로 뽑으면 안 됩니다. 다음 기준이 더 정확합니다.
+
+**훅으로 뽑을 만한 경우:**
+- `useState` + `useEffect`가 하나의 관심사로 묶여 있다 (예: 구독/해제, 디바운스)
+- 컴포넌트가 "어떻게"를 너무 많이 알고 있어 읽기 힘들다
+- 이름을 붙이면 의도가 드러난다 (`useDebouncedValue`, `useOnlineStatus`)
+
+**뽑지 않아도 되는 경우:**
+- 내장 훅을 한 번 감싸기만 하는 얇은 래퍼
+- 한 곳에서만 쓰이고 이름을 붙여도 의도가 더 안 드러나는 경우
+- 훅 없이 **순수 함수**로 충분한 계산 (훅이 필요 없는데 훅으로 만들 이유가 없다)
+
+### 반환값 설계: 튜플 vs 객체
+
+```tsx
+// 튜플: 호출부에서 이름을 자유롭게, 같은 훅을 여러 번 쓸 때 편함
+const [open, setOpen] = useToggle();
+
+// 객체: 반환값이 3개 이상이거나 앞으로 늘어날 때, 필요한 것만 구조분해
+const { data, error, isLoading, refetch } = useFetch(url);
+```
+
+기준은 단순합니다. **반환값이 2개 이하이고 순서가 자연스러우면 튜플, 그 이상이면 객체.** 객체는 필드를 추가해도 기존 호출부가 깨지지 않습니다.
+
+## 흔한 오해와 함정
+
+### 1. 매 렌더마다 새로 만들어지는 반환값
+
+훅이 반환하는 함수와 객체는 렌더마다 새 참조입니다. 이걸 받는 쪽에서 의존성 배열에 넣으면 이펙트가 매번 실행됩니다.
+
+```tsx
+// Before: 렌더마다 새 함수 → 사용처의 useEffect가 매번 재실행
+function useSearch() {
+  const [q, setQ] = useState("");
+  const reset = () => setQ("");
+  return { q, setQ, reset };
+}
+
+// After: 훅이 "참조 안정성"을 책임진다
+function useSearch() {
+  const [q, setQ] = useState("");
+  const reset = useCallback(() => setQ(""), []);
+  return { q, setQ, reset };
+}
+```
+
+훅을 **라이브러리처럼** 설계한다는 건, 사용하는 쪽이 `useCallback`을 신경 쓰지 않게 만드는 것입니다. 훅의 반환 함수는 안정적이어야 합니다.
+
+### 2. 의존성을 숨기는 콜백 인자
+
+```tsx
+// Before: onChange가 바뀔 때마다 구독이 해제/재구독
+function useWindowEvent(type, onChange) {
+  useEffect(() => {
+    window.addEventListener(type, onChange);
+    return () => window.removeEventListener(type, onChange);
+  }, [type, onChange]);
+}
+
+// After: 최신 콜백은 ref로 들고, 구독은 type에만 의존
+function useWindowEvent(type, onChange) {
+  const ref = useRef(onChange);
+  useEffect(() => { ref.current = onChange; });
+  useEffect(() => {
+    const handler = (e) => ref.current(e);
+    window.addEventListener(type, handler);
+    return () => window.removeEventListener(type, handler);
+  }, [type]);
+}
+```
+
+호출부가 인라인 화살표 함수를 넘겨도 구독이 안정적이어야 좋은 훅입니다. 이 패턴이 필요해지는 순간이 "이 훅의 API가 호출부에 부담을 주고 있다"는 신호입니다.
+
+### 3. 이름만 `use`인 훅
+
+`use` 접두사는 린터에게 "이 함수 안에서 훅을 호출한다"고 알리는 약속입니다. 훅을 전혀 안 쓰는 함수에 `use`를 붙이면 호출 위치 제약만 생기고 얻는 게 없습니다. 반대로 훅을 쓰는 함수에 `use`를 빼면 린터가 규칙 위반을 못 잡습니다.
+
+### 4. 만능 훅 (God Hook)
+
+`useCheckout()` 하나가 폼 상태, API 호출, 검증, 라우팅, 트래킹을 다 들고 있으면 컴포넌트에서 로직이 사라진 게 아니라 **파일만 옮겨진 것**입니다. 테스트도 어렵고, 상태 하나가 바뀌면 소비 컴포넌트 전체가 리렌더링됩니다. 작은 훅 여러 개를 합성하는 편이 낫습니다.
+
+```tsx
+function useCheckout() {
+  const form = useCheckoutForm();
+  const price = usePriceSummary(form.values);
+  const submit = useSubmitOrder(form.values);
+  return { form, price, submit };
+}
+```
+
+### 5. 이펙트로 파생 상태를 동기화
+
+훅 안에서 `useEffect`로 state를 계산해 다른 state에 넣는 패턴은 렌더를 한 번 더 일으킵니다. 렌더 중에 계산할 수 있는 값이라면 이펙트가 아니라 그냥 변수로 계산하세요.
+
+## 정리
+
+커스텀 훅의 핵심은 **"로직의 재사용"이 아니라 "상태를 가진 관심사에 경계와 이름을 부여하는 것"** 입니다. 호출마다 독립된 상태가 생기고, 소비 컴포넌트가 리렌더링 단위라는 사실을 기준으로 설계하세요.
+
+훅으로 뽑을지 고민될 때는 "같은 코드인가?"가 아니라 "같은 이유로 바뀌는가? 이름을 붙이면 의도가 더 선명해지는가?"를 물어보면 됩니다. 반환 참조의 안정성과 콜백 인자의 부담까지 챙기면, 호출하는 쪽이 신경 쓸 게 없는 훅이 됩니다.
