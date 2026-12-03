@@ -1,0 +1,139 @@
+---
+title: "React: controlled vs uncontrolled, 입력값의 진실은 누가 쥐고 있는가"
+date: "2026-12-03"
+category: "react"
+excerpt: "controlled와 uncontrolled의 차이는 문법이 아니라 '현재 값의 source of truth가 React state인가 DOM인가'입니다. input의 value 처리 방식과 재조정 과정, 그리고 value/defaultValue 혼용, null 값, key 리셋 같은 함정까지 짚습니다."
+tags: ["React", "Controlled Component", "Form", "DOM"]
+readingTime: 7
+---
+
+## controlled / uncontrolled가 존재하는 이유
+
+`<input>`은 React가 나오기 전부터 **스스로 값을 들고 있는** 엘리먼트였습니다. 사용자가 타이핑하면 브라우저가 DOM 노드의 `value`를 직접 갱신합니다. 이 값은 DOM이 소유합니다.
+
+React의 전제는 "UI는 state의 함수"입니다. 그런데 입력값만 DOM이 쥐고 있으면 전제가 깨집니다. 검증, 포맷팅(전화번호 하이픈), 다른 필드와의 연동처럼 **렌더링 중에 입력값이 필요한 순간** state에서는 그 값을 알 수 없기 때문입니다.
+
+그래서 React는 두 가지 선택지를 둡니다.
+
+> "현재 값의 진실을 DOM이 쥐는가, React state가 쥐는가?"
+
+- **uncontrolled**: DOM이 진실. React는 필요할 때 ref로 읽어간다.
+- **controlled**: React state가 진실. DOM은 state를 그대로 비추는 거울이다.
+
+둘 중 무엇이 더 낫다는 문제가 아니라, **값이 필요한 시점이 언제인가**의 문제입니다.
+
+## 내부 동작 방식
+
+### controlled: 이벤트 → state → 재렌더 → DOM 덮어쓰기
+
+```tsx
+const [value, setValue] = useState("");
+<input value={value} onChange={(e) => setValue(e.target.value)} />
+```
+
+한 글자를 입력했을 때 일어나는 일은 이렇습니다.
+
+```
+[키 입력] → 브라우저가 DOM value 변경
+        → onChange 호출 → setValue(새 값)
+        → 재렌더 → React가 props.value와 DOM value 비교
+        → 다르면 DOM value를 props 값으로 덮어씀
+```
+
+핵심은 마지막 단계입니다. React는 커밋 단계에서 `value` prop과 실제 DOM 값을 비교해 **어긋나 있으면 DOM을 prop으로 되돌립니다.** 그래서 `value`만 주고 `onChange`에서 state를 갱신하지 않으면 입력이 "먹히지 않는" 것처럼 보입니다. 브라우저는 글자를 넣었지만 React가 다음 렌더에서 원래 값으로 되돌려놓기 때문입니다. 이것이 controlled의 정의입니다. **DOM이 state를 거역할 수 없다.**
+
+이벤트 핸들러 안에서도 비슷한 일이 벌어집니다. React는 이벤트 처리 후 controlled 입력의 값을 state에 맞게 복원하는 단계(restore controlled state)를 따로 둡니다. `onChange`에서 값을 변형하거나 거부하는 패턴이 가능한 이유입니다.
+
+```tsx
+// 숫자만 허용: 거부된 입력은 DOM에 남지 않는다
+onChange={(e) => setValue(e.target.value.replace(/\D/g, ""))}
+```
+
+### uncontrolled: React는 초기값만 알려주고 손을 뗀다
+
+```tsx
+const ref = useRef<HTMLInputElement>(null);
+<input defaultValue="hello" ref={ref} />
+// 필요할 때: ref.current.value
+```
+
+`defaultValue`는 **마운트 시점에 DOM의 초기값으로 한 번만** 반영됩니다. 이후 리렌더에서 `defaultValue`가 바뀌어도 DOM은 건드리지 않습니다. React는 이 입력의 현재 값을 모릅니다. 타이핑해도 리렌더가 발생하지 않는 것은 덕분이기도 합니다.
+
+### React는 어떻게 둘을 구분하는가
+
+별도 설정이 있는 게 아닙니다. 렌더 시점에 **`value` prop이 `undefined`가 아닌가**로 판단합니다. 이 단순한 규칙이 뒤에 나올 함정의 원인입니다.
+
+## 실제로 언제 쓰는가
+
+| | controlled | uncontrolled |
+|---|---|---|
+| 값의 소유자 | React state | DOM |
+| 입력마다 리렌더 | 발생 | 없음 |
+| 적합한 경우 | 실시간 검증, 포맷팅, 의존 필드, 조건부 비활성화 | 제출 시점에만 값이 필요한 단순 폼 |
+| 파일 입력 | 불가 (`<input type="file">`은 항상 uncontrolled) | 가능 |
+
+**controlled가 맞는 경우:**
+- 입력 중에 값에 따라 UI가 바뀐다 (글자 수, 검색 자동완성, 버튼 활성화)
+- 입력값을 변형해야 한다 (대문자 변환, 숫자만 허용)
+- 여러 컴포넌트가 같은 값을 공유한다
+
+**uncontrolled가 맞는 경우:**
+- 제출 시점에만 값을 읽으면 된다 (`FormData` 활용)
+- 입력이 매우 많아 키 입력마다 리렌더가 부담이다
+- 비-React 코드와 DOM을 공유한다
+
+여행 서비스의 검색 폼을 예로 들면, 목적지 자동완성은 입력 중 값이 필요하니 controlled, 투숙객 요청사항 같은 긴 텍스트는 제출 시에만 필요하니 uncontrolled로 두는 식입니다. 한 폼 안에 섞어도 됩니다.
+
+```tsx
+// 제출 시점에만 읽는 uncontrolled 폼
+function onSubmit(e: React.FormEvent<HTMLFormElement>) {
+  e.preventDefault();
+  const data = new FormData(e.currentTarget);
+  console.log(data.get("memo"));
+}
+```
+
+## 흔한 오해와 함정
+
+### 1. "controlled는 느리다"
+
+키 입력마다 해당 컴포넌트가 리렌더되는 것은 사실입니다. 하지만 대부분 병목은 입력 자체가 아니라 **state를 들고 있는 상위 컴포넌트가 무거운 자식까지 같이 리렌더하는 것**입니다. state를 입력 컴포넌트 안으로 내리거나, 무거운 자식을 분리하는 것이 먼저입니다. 이유 없이 uncontrolled로 바꿀 일은 아닙니다.
+
+### 2. uncontrolled → controlled 전환 경고
+
+```tsx
+// 수정 전: 초기에 undefined → 나중에 문자열
+const [name, setName] = useState<string>();
+<input value={name} onChange={(e) => setName(e.target.value)} />
+
+// 수정 후: 항상 문자열
+const [name, setName] = useState("");
+```
+
+앞서 본 것처럼 React는 `value !== undefined`로 모드를 판단합니다. 첫 렌더에 `undefined`면 uncontrolled로 마운트되고, 이후 값이 생기는 순간 controlled로 바뀝니다. React는 이 전환을 지원하지 않아 경고를 냅니다. **`null`도 같은 취급**입니다. API 응답이 `null`일 수 있다면 `value={data ?? ""}`로 방어해야 합니다.
+
+### 3. value와 defaultValue를 동시에 지정
+
+둘을 같이 주면 React는 경고하고 `value`를 우선합니다. "초기값은 defaultValue로, 이후는 value로"라는 식의 혼용은 의도대로 동작하지 않습니다. 모드는 하나만 고르세요.
+
+### 4. defaultValue를 바꿨는데 화면이 안 바뀐다
+
+```tsx
+// 수정 전: 다른 유저를 선택해도 input에는 이전 값이 남는다
+<input defaultValue={user.name} />
+
+// 수정 후: key로 정체성을 바꿔 다시 마운트
+<input key={user.id} defaultValue={user.name} />
+```
+
+`defaultValue`는 마운트 때만 읽히므로, 초기값을 바꾸고 싶다면 **key로 인스턴스를 새로 만들어야** 합니다. key가 "정체성"이라는 점이 여기서 다시 쓰입니다.
+
+### 5. 비동기 setState와 커서 튐
+
+controlled 입력의 `onChange`에서 `await` 이후에 state를 갱신하면, 그 사이 React가 DOM을 이전 값으로 되돌리고 커서가 끝으로 튑니다. 입력 state는 **동기적으로 갱신**하고, 서버 반영은 별도로 처리하세요.
+
+## 정리
+
+controlled와 uncontrolled의 차이는 **"입력값의 진실을 React state가 쥐는가, DOM이 쥐는가"** 입니다. React는 `value` prop이 `undefined`인지로 모드를 판단하고, controlled일 때는 매 커밋마다 DOM을 state에 맞춰 덮어씁니다.
+
+렌더링 중에 값이 필요하면 controlled, 제출 시점에만 필요하면 uncontrolled를 고르면 됩니다. 폼의 각 필드를 만들 때 "이 값을 언제 읽는가?"를 먼저 물어보세요.
