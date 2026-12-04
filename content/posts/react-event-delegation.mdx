@@ -1,0 +1,111 @@
+---
+title: "React 이벤트 위임: 핸들러는 정말 버튼에 붙어 있을까?"
+date: "2026-12-04"
+category: "react"
+excerpt: "React는 onClick을 DOM 요소에 붙이지 않고 루트 컨테이너 한 곳에서 받아 직접 디스패치합니다. SyntheticEvent가 왜 생겼고, 네이티브 이벤트와 섞이면 왜 순서가 꼬이는지 내부 동작부터 짚어봅니다."
+tags: ["React", "이벤트 위임", "SyntheticEvent", "stopPropagation"]
+readingTime: 7
+---
+
+## 이벤트 위임이 존재하는 이유
+
+`<button onClick={handle}>`을 쓸 때 우리는 자연스럽게 "버튼에 리스너가 붙는다"고 생각합니다. 하지만 DOM을 열어 보면 버튼에는 `click` 리스너가 없습니다. React가 **루트 컨테이너 하나에만** 리스너를 달아 두고, 이벤트가 올라오면 직접 "누구의 핸들러를 호출할지" 찾아 실행하기 때문입니다.
+
+이 구조가 필요했던 이유는 세 가지입니다.
+
+1. **리스너 수와 메모리** — 리스트에 1,000개의 행이 있으면 1,000개의 리스너를 붙이고 떼야 합니다. 위임은 이 비용을 상수로 만듭니다.
+2. **마운트/언마운트 비용** — 렌더링이 DOM을 만들고 지울 때마다 `addEventListener`/`removeEventListener`를 짝 맞춰 호출하는 부담이 사라집니다.
+3. **브라우저 차이 흡수** — 과거 IE의 `attachEvent`, 이벤트 객체 필드 차이 등을 한 겹 감싸 동일한 인터페이스를 제공해야 했습니다.
+
+> 핸들러는 요소에 붙는 것이 아니라, **React의 Fiber 트리에 저장**됩니다.
+
+## 내부 동작 방식
+
+### 1. props에 저장될 뿐, 리스너는 아니다
+
+렌더링 중 `onClick`은 DOM 노드에 연결되지 않습니다. React는 DOM 노드에 현재 props를 참조로 달아 둡니다(내부적으로 `__reactProps$xxxx` 같은 키).
+
+```
+[root container] ← 여기에만 click 리스너 (capture + bubble 각각)
+   └─ div        (props: { onClick })
+       └─ button (props: { onClick })
+```
+
+### 2. 디스패치 과정
+
+클릭이 발생했을 때의 흐름입니다.
+
+```
+브라우저 click
+  → root의 네이티브 리스너 실행
+  → event.target으로 가장 가까운 Fiber 탐색
+  → Fiber 트리를 위로 따라가며 onClick 핸들러 수집
+      (capture 단계: 루트 → 타깃 / bubble 단계: 타깃 → 루트)
+  → SyntheticEvent 생성 후 수집한 핸들러를 순서대로 실행
+```
+
+핵심은 **전파(propagation)를 브라우저가 아닌 React가 시뮬레이션**한다는 점입니다. 브라우저의 버블링은 이미 root까지 올라와 끝났고, 그 뒤에 React가 Fiber 트리 기준으로 다시 "버블링"을 흉내 냅니다. 그래서 Portal로 렌더링한 모달 안의 클릭도, DOM상으로는 `body`에 있지만 React 트리상 부모 컴포넌트의 `onClick`까지 올라갑니다.
+
+### 3. SyntheticEvent
+
+`SyntheticEvent`는 네이티브 이벤트를 감싼 래퍼입니다. `e.nativeEvent`로 원본에 접근할 수 있습니다. React 16까지는 객체 풀링 때문에 비동기 코드에서 `e.persist()`가 필요했지만, **React 17부터 풀링이 제거**되어 이 제약은 없습니다.
+
+### 4. React 17의 변경: document → root
+
+React 16은 리스너를 `document`에 달았고, 17부터는 `ReactDOM.createRoot`(또는 `render`)에 넘긴 **루트 컨테이너**에 답니다. 이유는 한 페이지에 여러 React 버전/루트가 공존할 때(마이크로 프론트엔드, 점진적 마이그레이션) 서로의 `stopPropagation`이 간섭하지 않게 하기 위해서입니다.
+
+## 실제로 언제 이 지식이 필요한가
+
+- **리스트 렌더링 최적화 판단**: 행마다 `onClick`을 달아도 DOM 리스너가 늘지 않습니다. "행마다 핸들러 달면 느리다"는 걱정은 React에서는 대부분 해당되지 않습니다. 비용은 리스너가 아니라 **핸들러 클로저 생성과 리렌더링**에 있습니다.
+- **외부 라이브러리와 혼용**: 드롭다운 바깥 클릭 감지, 지도/차트 SDK처럼 네이티브 `addEventListener`를 쓰는 코드와 React 핸들러가 섞이는 경우.
+- **Portal·모달**: DOM 위치와 React 트리 위치가 다를 때 이벤트가 어디로 전파되는지 예측해야 할 때.
+
+## 흔한 오해와 함정
+
+### 함정 1: 네이티브 `stopPropagation`과 순서가 어긋난다
+
+React 핸들러에서 `e.stopPropagation()`을 호출해도, **이미 root까지 올라온 네이티브 이벤트**는 root보다 안쪽에 붙은 네이티브 리스너를 막지 못합니다. 반대로 root 안쪽의 네이티브 리스너가 `stopPropagation`을 호출하면 이벤트가 root에 도달하지 못해 React 핸들러가 **아예 실행되지 않습니다**.
+
+```tsx
+// src/components/Dropdown.tsx
+useEffect(() => {
+  const el = ref.current;
+  // 네이티브 리스너: 버블링을 root 전에 끊어버린다
+  const stop = (e: MouseEvent) => e.stopPropagation();
+  el?.addEventListener("click", stop);
+  return () => el?.removeEventListener("click", stop);
+}, []);
+
+// 자식의 onClick={...}은 호출되지 않는다.
+// 이벤트가 root에 도달하기 전에 끊겼기 때문이다.
+```
+
+### 함정 2: document 레벨 리스너와의 순서
+
+```tsx
+// 수정 전: React 16 시절 감각
+document.addEventListener("click", closeMenu);
+// React의 e.stopPropagation()으로 막을 수 있다고 기대
+
+// 수정 후: React 17+ 에서는 root가 먼저 받는다
+// document 리스너는 root보다 위에 있으므로
+// e.stopPropagation()은 React 17+ 에서 document 리스너까지 막는다.
+// 하지만 e.nativeEvent.stopImmediatePropagation()이 필요한 경우는
+// "같은 노드(root)에 붙은 다른 네이티브 리스너"를 막을 때뿐이다.
+```
+
+정리하면 React 17 이후에는 React의 `stopPropagation`이 `document`의 리스너를 막을 수 있지만, root와 그 **아래**에 있는 네이티브 리스너에는 효과가 없습니다.
+
+### 함정 3: 위임되지 않는 이벤트
+
+모든 이벤트가 버블링되는 건 아닙니다. `scroll`(과거), `focus`/`blur`, `load`, `media` 이벤트 등은 버블링하지 않거나 특성이 달라, React는 이를 별도로 처리합니다(`focus`/`blur`는 `focusin`/`focusout` 기반으로 위임, 일부는 요소에 직접 리스너를 부착). "React의 모든 이벤트는 root에서 받는다"는 말은 대부분 맞지만 전부는 아닙니다.
+
+### 함정 4: passive 리스너
+
+`onWheel`, `onTouchStart` 등은 브라우저가 기본적으로 passive로 취급하는 경우가 있어, React 핸들러 안에서 `e.preventDefault()`를 호출해도 동작하지 않을 수 있습니다. 이럴 때는 `useEffect`에서 `{ passive: false }`로 네이티브 리스너를 직접 등록해야 합니다.
+
+## 정리
+
+React 이벤트 시스템의 핵심은 **"리스너는 root에 하나, 핸들러는 Fiber 트리에, 전파는 React가 직접 재현"** 한다는 것입니다.
+
+React 핸들러만 쓰는 코드에서는 이 구조를 의식할 필요가 거의 없지만, 네이티브 리스너나 외부 SDK, Portal이 섞이는 순간 이벤트 순서가 문제의 원인이 됩니다. 그때는 "이벤트가 root에 도달했는가?"부터 확인해 보세요.
