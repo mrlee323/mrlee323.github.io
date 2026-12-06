@@ -1,0 +1,166 @@
+---
+title: "Suspense 동작 원리: throw된 Promise가 로딩 UI가 되기까지"
+date: "2026-12-06"
+category: "react"
+excerpt: "Suspense는 로딩 스피너 컴포넌트가 아니라, 렌더링을 중단하고 재개하는 메커니즘입니다. Promise를 throw하는 방식이 왜 선택됐고 React 내부에서 어떻게 처리되는지 살펴봅니다."
+tags: ["React", "Suspense", "Concurrent", "Rendering"]
+readingTime: 7
+---
+
+## Suspense가 존재하는 이유
+
+데이터를 가져오는 컴포넌트의 전통적인 패턴은 이랬습니다.
+
+```tsx
+function Profile({ id }: { id: string }) {
+  const [data, setData] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    fetchUser(id).then((u) => {
+      setData(u);
+      setLoading(false);
+    });
+  }, [id]);
+
+  if (loading) return <Spinner />;
+  return <div>{data!.name}</div>;
+}
+```
+
+문제는 로딩 상태가 **모든 컴포넌트에 흩어진다**는 점입니다. 부모-자식이 각자 fetch하면 waterfall이 생기고, 각 컴포넌트가 자기 스피너를 그려서 화면에 스피너가 여러 개 뜹니다. 또 `useEffect`는 렌더 이후에 실행되므로, 데이터가 필요하다는 사실을 렌더가 끝나고 나서야 알게 됩니다.
+
+Suspense의 아이디어는 반대입니다.
+
+> "컴포넌트는 데이터가 있다고 가정하고 그린다. 없으면 렌더링 자체를 멈춘다."
+
+로딩 상태 관리를 컴포넌트에서 빼서, **트리의 위쪽 경계(boundary)가 선언적으로 처리**하게 만든 겁니다.
+
+## 내부 동작 방식
+
+### 1. Promise를 throw한다
+
+데이터가 아직 없을 때 컴포넌트는 값을 반환하는 대신 Promise를 던집니다.
+
+```tsx
+// 개념을 보여주는 단순화된 코드
+function readUser(id: string) {
+  const entry = cache.get(id);
+  if (entry?.status === "done") return entry.value;
+  if (entry?.status === "error") throw entry.error;
+  if (!entry) {
+    const promise = fetchUser(id).then(
+      (v) => cache.set(id, { status: "done", value: v }),
+      (e) => cache.set(id, { status: "error", error: e })
+    );
+    cache.set(id, { status: "pending", promise });
+  }
+  throw cache.get(id)!.promise; // 렌더 중단
+}
+```
+
+JS에서 `throw`는 어떤 값이든 던질 수 있습니다. React는 이 특성을 이용해 **콜 스택을 한 번에 되감는 수단**으로 throw를 씁니다. 별도의 문법 지원(async 컴포넌트가 아닌 동기 함수)이 필요 없고, 중간에 있는 모든 컴포넌트가 이를 몰라도 됩니다.
+
+### 2. React가 가장 가까운 경계를 찾는다
+
+렌더 중 throw된 값이 Promise(thenable)이면, React는 Fiber 트리를 위로 거슬러 올라가며 가장 가까운 `<Suspense>`를 찾습니다. 에러 처리와 비슷한 경로를 타지만, 결과는 다릅니다.
+
+```
+<Suspense fallback={<Skeleton />}>
+  <Layout>
+    <Profile />   ← Promise throw
+  </Layout>
+</Suspense>
+```
+
+- 경계 안쪽의 작업은 **버려지거나 보류**됩니다.
+- 경계에서 `fallback`이 렌더됩니다.
+- React는 그 Promise에 `.then(retry)`를 걸어둡니다.
+
+### 3. resolve되면 다시 렌더한다
+
+Promise가 settle되면 React는 해당 경계의 렌더를 **처음부터 다시 시도**합니다. 컴포넌트 함수가 다시 호출되고, 이번엔 캐시에 값이 있으니 throw하지 않고 정상 반환합니다.
+
+여기서 중요한 사실이 있습니다. **throw 이전의 로컬 상태는 이어지지 않습니다.** 마운트된 적 없는 컴포넌트는 state가 없고, 렌더는 순수 함수여야 하므로 다시 호출해도 안전해야 합니다. Suspense가 동작하려면 렌더가 순수해야 한다는 전제가 있는 셈입니다.
+
+### 4. 이미 보이는 UI는 숨기기만 한다
+
+이미 마운트된 트리가 다시 suspend되면(예: 새 데이터 로딩), React는 기존 DOM을 `display: none` 처리하고 fallback을 보여줍니다. 내부 컴포넌트의 **state는 보존**됩니다. 언마운트하지 않기 때문입니다.
+
+## 실제로 언제 쓰는가
+
+Suspense는 단독으로 데이터 fetch를 해주지 않습니다. **Suspense를 지원하는 소스**가 필요합니다.
+
+- `React.lazy` 코드 스플리팅
+- Suspense 대응 데이터 라이브러리 (React Query의 `useSuspenseQuery` 등)
+- Next.js App Router의 서버 컴포넌트 스트리밍, `use(promise)`
+- 직접 만든 캐시 + throw 패턴 (권장하지 않음)
+
+```tsx
+// app/hotels/page.tsx
+export default function Page() {
+  return (
+    <>
+      <SearchHeader />
+      <Suspense fallback={<HotelListSkeleton />}>
+        <HotelList />
+      </Suspense>
+    </>
+  );
+}
+```
+
+OTA 서비스처럼 헤더·필터는 즉시 보여주고, 느린 검색 결과만 스켈레톤으로 대체하는 화면에 잘 맞습니다. 경계를 어디에 두느냐가 곧 **사용자가 인지하는 로딩 단위**를 결정합니다.
+
+**경계를 나눠야 하는 경우:**
+- 응답 속도가 다른 영역 (빠른 헤더 vs 느린 목록)
+- 독립적으로 나타나도 어색하지 않은 영역
+
+**하나로 묶는 편이 나은 경우:**
+- 함께 나타나지 않으면 레이아웃이 깨지는 영역
+- 스켈레톤이 연달아 깜빡이는 것이 더 거슬릴 때
+
+## 흔한 오해와 함정
+
+### 1. 컴포넌트 안에서 fetch를 시작하면 매번 새 Promise가 생긴다
+
+```tsx
+// 잘못된 예: 렌더마다 새 Promise
+function Profile({ id }: { id: string }) {
+  const user = use(fetchUser(id)); // 재시도할 때마다 새 요청
+  return <div>{user.name}</div>;
+}
+```
+
+재시도는 컴포넌트를 처음부터 다시 렌더하므로, 캐시되지 않은 Promise를 만들면 **무한 suspend 루프**에 빠집니다. Promise는 렌더 바깥(캐시, 부모, 서버 컴포넌트)에서 만들어 안정적인 참조로 넘겨야 합니다.
+
+### 2. 경계 없이 suspend하면
+
+가장 가까운 Suspense가 없으면 에러가 납니다. 단, React 18+에서 `startTransition` 안의 업데이트라면 **이미 보이는 UI를 fallback으로 바꾸지 않고** 이전 화면을 유지합니다.
+
+```tsx
+// 탭 전환 시 기존 화면을 유지한 채 백그라운드에서 로딩
+startTransition(() => setTab("reviews"));
+```
+
+### 3. Suspense는 에러를 처리하지 않는다
+
+reject된 Promise는 렌더 에러로 전파됩니다. 따라서 **Suspense는 Error Boundary와 짝**으로 써야 합니다.
+
+```tsx
+<ErrorBoundary fallback={<Retry />}>
+  <Suspense fallback={<Skeleton />}>
+    <HotelList />
+  </Suspense>
+</ErrorBoundary>
+```
+
+### 4. 중첩 경계의 waterfall
+
+경계 안에서 자식이 순차적으로 suspend하면 waterfall이 생깁니다. 부모에서 필요한 요청을 **미리 시작(preload)** 하거나 서버에서 병렬로 시작해야 합니다. Suspense가 waterfall을 자동으로 없애주지는 않습니다.
+
+## 정리
+
+Suspense의 핵심은 **"Promise를 throw해 렌더를 중단하고, 경계에서 fallback을 보여준 뒤, resolve되면 다시 렌더한다"** 입니다.
+
+로딩 UI를 컴포넌트가 아니라 경계에서 선언하고 싶을 때, 그리고 Suspense 호환 데이터 소스를 쓸 때 사용하세요. 직접 throw 패턴을 구현하기보다는 검증된 라이브러리나 `use`에 맡기고, **경계의 위치를 UX 단위로 설계**하는 데 집중하는 것이 좋습니다.
