@@ -1,0 +1,125 @@
+---
+title: "React.memo와 얕은 비교: 리렌더링을 건너뛰는 조건은 생각보다 좁다"
+date: "2026-12-07"
+category: "react"
+excerpt: "React.memo는 '값이 같으면 렌더링을 생략'하는 마법이 아니라, props를 Object.is로 하나씩 비교하는 얕은 게이트입니다. 왜 얕은 비교가 선택됐는지, 어떤 경우에 조용히 무력화되는지 살펴봅니다."
+tags: ["React", "memo", "Shallow Compare", "Rendering"]
+readingTime: 7
+---
+
+## React.memo가 존재하는 이유
+
+React의 기본 규칙은 단순합니다. **부모가 렌더링되면 자식도 렌더링됩니다.** props가 바뀌었는지는 묻지 않습니다.
+
+이 선택에는 이유가 있습니다. 렌더링은 순수 함수 호출일 뿐이고, 대부분의 컴포넌트에서는 호출 비용이 비교 비용보다 쌉니다. 모든 컴포넌트에 비교를 붙이면 비교가 오히려 오버헤드가 됩니다.
+
+문제는 일부 컴포넌트입니다. 호텔 검색 결과 리스트처럼 자식이 수백 개이고, 필터 입력창이 타이핑될 때마다 부모가 리렌더링되는 경우입니다. 이때만큼은 "props가 그대로면 건너뛰어 달라"는 **선택적 옵트아웃**이 필요합니다. `React.memo`가 그 장치입니다.
+
+> memo는 최적화 기본값이 아니라, 측정된 병목에 붙이는 예외 장치입니다.
+
+## 내부 동작 방식
+
+`memo(Component)`는 컴포넌트를 감싸 특별한 fiber 타입(`MemoComponent`)을 만듭니다. 이 fiber가 렌더링 단계(beginWork)에서 하는 일은 대략 다음과 같습니다.
+
+```
+[부모 렌더링] → [자식 fiber 발견]
+        ↓
+  prevProps vs nextProps 비교 (compare 함수)
+        ↓
+  같다 + ref 동일 + 자신의 state/context 변경 없음
+        ↓
+  bailout: 자식 렌더링 함수 호출 생략, 하위 트리 재사용
+```
+
+비교 함수의 기본값이 `shallowEqual`입니다. 개념적으로는 이렇습니다.
+
+```js
+// 개념적 구현 (실제는 React 내부 shallowEqual)
+function shallowEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every(
+    (k) => Object.hasOwn(b, k) && Object.is(a[k], b[k])
+  );
+}
+```
+
+핵심은 두 가지입니다.
+
+1. **props 객체의 각 키를 `Object.is`로 한 단계만 비교합니다.** `{ a: {x: 1} }`과 `{ a: {x: 1} }`은 내용이 같아도 참조가 다르니 다릅니다.
+2. **깊은 비교가 아닙니다.** 이건 실수가 아니라 설계입니다. 깊은 비교는 객체 크기에 비례해 비용이 늘고, 순환 참조나 거대한 데이터에서 렌더링보다 비싸질 수 있습니다. 얕은 비교는 O(props 개수)로 상한이 고정됩니다.
+
+또 하나 짚을 점. memo가 막는 것은 **부모로부터 오는 리렌더링뿐**입니다. 컴포넌트 자신의 `useState` 변경이나 구독 중인 Context 변경은 memo로 막을 수 없습니다. 이 경우 bailout 조건 자체에 걸리지 않습니다.
+
+## 실제로 언제 쓰는가
+
+효과가 있는 조건은 세 가지가 동시에 맞을 때입니다.
+
+- 자식의 렌더링 비용이 **실제로 크다** (큰 리스트, 복잡한 차트)
+- 부모가 **자주** 리렌더링된다
+- 자식에게 전달되는 props가 **대부분 안정적인 참조**다
+
+```tsx
+// src/features/hotel/HotelCard.tsx
+const HotelCard = memo(function HotelCard({ hotel, onSelect }: Props) {
+  return <Card onClick={() => onSelect(hotel.id)}>{hotel.name}</Card>;
+});
+```
+
+세 번째 조건이 핵심입니다. memo는 단독으로 쓰는 도구가 아니라, 부모 쪽에서 props 참조를 안정화하는 작업(`useCallback`, `useMemo`, 상태 구조 정리)과 **한 쌍**으로 동작합니다.
+
+**적합한 경우:**
+- 같은 props로 반복 렌더링되는 무거운 리프 컴포넌트
+- 리스트 아이템처럼 개수가 많고 개별 변경이 드문 컴포넌트
+
+**쓰지 않아도 되는 경우:**
+- 렌더링이 가벼운 컴포넌트 (비교 비용 ≥ 렌더 비용)
+- children이나 인라인 객체/함수를 매번 새로 넘기는 컴포넌트
+
+## 흔한 오해와 함정
+
+### 1. 인라인 객체·함수는 memo를 조용히 무력화한다
+
+```tsx
+// 수정 전: 매 렌더마다 새 참조 → memo가 항상 실패
+<HotelCard
+  hotel={hotel}
+  style={{ margin: 8 }}
+  onSelect={(id) => select(id)}
+/>
+
+// 수정 후: 참조 안정화
+const style = useMemo(() => ({ margin: 8 }), []);
+const handleSelect = useCallback((id: string) => select(id), [select]);
+<HotelCard hotel={hotel} style={style} onSelect={handleSelect} />
+```
+
+memo를 붙였는데 효과가 없다면, 대부분 이 문제입니다. 오히려 비교 비용만 추가로 냅니다.
+
+### 2. children도 props다
+
+`<Memoized><Child /></Memoized>`에서 `<Child />`는 JSX가 평가될 때마다 새 React 엘리먼트 객체가 됩니다. 즉 `children` prop의 참조가 매번 달라져 memo가 무의미해집니다.
+
+### 3. 커스텀 비교 함수는 양날의 검
+
+```tsx
+memo(Comp, (prev, next) => prev.hotel.id === next.hotel.id);
+```
+
+`id`만 비교하면 `hotel.price`가 바뀌어도 화면이 갱신되지 않습니다. 비교 함수에서 빠뜨린 prop은 **stale UI 버그**로 돌아옵니다. 함수형 prop까지 무시하면 오래된 클로저를 호출하게 됩니다. 정말 필요할 때가 아니면 기본 얕은 비교를 쓰는 편이 안전합니다.
+
+### 4. memo는 의미적 보장이 아니라 성능 힌트다
+
+React는 필요하다면 memo된 컴포넌트도 다시 렌더링할 수 있습니다. 렌더링 횟수에 로직의 정확성을 의존하면 안 됩니다. 부수효과는 렌더링 안이 아니라 effect에 두어야 합니다.
+
+### 5. React Compiler와의 관계
+
+React Compiler가 켜진 프로젝트에서는 컴파일러가 컴포넌트와 값을 자동으로 메모이제이션합니다. 수동 memo/useCallback은 점차 필요한 곳(컴파일러가 처리하지 못하는 경계)으로 줄어듭니다. 다만 "참조 안정성이 곧 렌더링 생략 조건"이라는 원리는 그대로입니다.
+
+## 정리
+
+`React.memo`의 핵심은 **"props를 한 단계 Object.is로 비교해, 같으면 렌더링을 건너뛴다"** 입니다.
+
+무거운 컴포넌트가 자주 같은 props로 다시 그려질 때, 그리고 부모에서 props 참조를 안정화할 수 있을 때만 쓰세요. 먼저 Profiler로 병목을 확인하고, memo를 붙인 뒤에는 정말 렌더링이 줄었는지 다시 측정해 보는 것이 순서입니다.
