@@ -1,0 +1,111 @@
+---
+title: "React.lazy와 코드 스플리팅: 번들을 쪼개는 건 import() 한 줄이 아니다"
+date: "2026-12-09"
+category: "react"
+excerpt: "React.lazy는 동적 import를 컴포넌트로 바꿔주는 얇은 어댑터입니다. 번들러가 청크를 나누는 방식, Suspense와 맞물리는 내부 동작, 그리고 쪼개도 빨라지지 않는 함정까지 파헤칩니다."
+tags: ["React", "React.lazy", "Code Splitting", "Suspense"]
+readingTime: 7
+---
+
+## React.lazy가 존재하는 이유
+
+SPA의 초기 로딩이 느린 가장 흔한 원인은 **첫 화면에 필요 없는 코드까지 하나의 번들에 담기는 것**입니다. OTA 서비스처럼 검색, 상세, 결제, 마이페이지가 한 앱에 있으면 사용자는 검색 화면만 보는데도 결제 로직과 차트 라이브러리를 내려받습니다.
+
+코드 스플리팅 자체는 React의 기능이 아닙니다. 번들러(webpack, Vite/Rollup, Turbopack)의 기능이고, 트리거는 **동적 `import()`** 입니다. 문제는 `import()`가 Promise를 반환한다는 점입니다. 컴포넌트는 렌더링 중 동기적으로 값이 있어야 하는데, 아직 로드되지 않은 모듈은 줄 수 없습니다.
+
+> React.lazy는 "Promise를 반환하는 import"와 "동기적으로 렌더링되는 컴포넌트" 사이의 간극을 메우는 어댑터입니다.
+
+## 내부 동작 방식
+
+### 1. 번들러 단계: 청크 분리
+
+```javascript
+const Checkout = React.lazy(() => import("./Checkout"));
+```
+
+번들러는 `import("./Checkout")`를 발견하면 `Checkout`과 그 전용 의존성을 **별도 청크 파일**로 분리하고, 호출 시점에 `<script>`를 주입해 로드하는 런타임 코드로 바꿉니다. 이미 메인 번들에 있는 모듈은 중복되지 않고 공유 청크로 빠집니다.
+
+### 2. React 단계: 상태 머신
+
+`React.lazy`는 내부적으로 `{ _status, _result }`를 가진 객체를 만듭니다.
+
+```
+Uninitialized(-1) → Pending(0) → Resolved(1) | Rejected(2)
+```
+
+1. 처음 렌더링되어 `init`이 호출되면 loader 함수를 실행해 Promise를 얻고 `Pending`으로 바꿉니다.
+2. Promise가 resolve되면 모듈의 `default` export를 `_result`에 저장하고 `Resolved`가 됩니다.
+3. `Pending` 상태에서 렌더링이 시도되면 **Promise 자체를 throw** 합니다.
+4. 가장 가까운 `<Suspense>`가 이를 잡아 fallback을 보여주고, Promise가 끝나면 다시 렌더링합니다.
+
+즉 "로딩 중"이라는 상태를 컴포넌트가 가지는 게 아니라, **throw로 상위 경계에 위임**합니다. loader는 한 번만 실행되고 결과는 캐시되므로 두 번째 렌더링부터는 동기적으로 컴포넌트가 반환됩니다.
+
+## 실제로 언제 쓰는가
+
+효과가 큰 분리 지점은 세 가지입니다.
+
+```tsx
+// src/routes/index.tsx
+const Checkout = lazy(() => import("./Checkout"));
+
+<Suspense fallback={<CheckoutSkeleton />}>
+  <Checkout />
+</Suspense>
+```
+
+**적합한 경우:**
+- **라우트 단위**: 페이지 진입 시점에만 필요한 코드. 가장 안전하고 효과가 큽니다.
+- **조건부 UI**: 모달, 드로어, 날짜 선택 달력처럼 사용자 행동 이후에 열리는 무거운 컴포넌트.
+- **무거운 서드파티**: 차트, 에디터, 지도 SDK.
+
+**쓰지 않아도 되는 경우:**
+- 첫 화면에 바로 보이는 컴포넌트(LCP 요소). 오히려 워터폴만 늘어납니다.
+- 몇 KB 수준의 작은 컴포넌트. 요청 한 번의 비용이 절약분보다 큽니다.
+
+## 흔한 오해와 함정
+
+### 1. lazy를 렌더 함수 안에서 선언
+
+```tsx
+// ❌ 수정 전: 렌더마다 새 lazy 타입 생성
+function Page() {
+  const Chart = lazy(() => import("./Chart"));
+  return <Chart />;
+}
+
+// ✅ 수정 후: 모듈 최상위에서 한 번만 선언
+const Chart = lazy(() => import("./Chart"));
+function Page() {
+  return <Chart />;
+}
+```
+
+렌더마다 새로운 컴포넌트 타입이 만들어지면 React는 매번 다른 컴포넌트로 보고 **언마운트 후 재마운트**하며 상태가 모두 날아갑니다. 재조정이 타입 동일성(`===`)으로 판단한다는 점을 떠올리면 당연한 결과입니다.
+
+### 2. default export만 지원
+
+`lazy`는 `default` export를 기대합니다. named export라면 중간에 매핑해야 합니다.
+
+```tsx
+const Modal = lazy(() => import("./ui").then((m) => ({ default: m.Modal })));
+```
+
+### 3. 로드 실패는 Suspense가 아닌 Error Boundary의 몫
+
+배포 직후 구 버전 청크 해시가 사라져 `ChunkLoadError`가 나는 경우가 현실에서 자주 있습니다. Suspense는 pending만 처리하므로 **rejected는 Error Boundary로 올라갑니다.** 새로고침 유도나 재시도 UI를 반드시 두세요.
+
+### 4. 쪼갰는데 빨라지지 않는 경우
+
+- 클릭 후에야 청크를 받으면 체감 지연이 생깁니다. 버튼 hover나 idle 시점에 `import()`를 미리 호출(prefetch)하면 해소됩니다.
+- 여러 lazy 컴포넌트가 중첩되면 청크 로딩이 직렬 워터폴이 됩니다.
+- Suspense fallback이 레이아웃과 다르면 CLS가 생깁니다.
+
+### 5. SSR에서는 한계가 있다
+
+`React.lazy`는 클라이언트 중심 기능입니다. Next.js에서는 `next/dynamic`이 SSR 옵션과 함께 같은 역할을 감싸 제공합니다.
+
+## 정리
+
+React.lazy의 핵심은 **"동적 import의 Promise를 throw로 Suspense에 넘겨, 로딩을 선언적으로 다루는 것"** 입니다. 실제 번들 분리는 번들러가 합니다.
+
+첫 화면에 필요 없는 라우트, 모달, 무거운 라이브러리부터 분리하세요. 그리고 분리 후에는 번들 분석기로 청크가 정말 나뉘었는지, 실패 시 Error Boundary가 받는지 꼭 확인하세요.
