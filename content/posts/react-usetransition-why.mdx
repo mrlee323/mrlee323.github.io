@@ -1,0 +1,145 @@
+---
+title: "React: useTransition이 필요한 이유, 업데이트에 우선순위를 매기는 방식"
+date: "2026-12-10"
+category: "react"
+excerpt: "모든 setState가 똑같이 급하다는 가정이 입력 지연의 원인이었습니다. useTransition이 업데이트를 긴급/전환 레인으로 나누고, 렌더를 중단·폐기할 수 있게 만드는 내부 구조를 살펴봅니다."
+tags: ["React", "useTransition", "Concurrent", "렌더링"]
+readingTime: 7
+---
+
+## useTransition이 존재하는 이유
+
+검색창에 글자를 입력하면 하단의 5,000행짜리 리스트가 필터링되는 화면을 떠올려 보세요. 타이핑할 때마다 버벅입니다. 디바운스를 걸면 입력은 부드러워지지만, 리스트가 갱신되는 시점이 늦어질 뿐 **한 번 시작된 렌더는 여전히 메인 스레드를 통째로 점유**합니다.
+
+근본 원인은 React 17까지의 렌더링 모델에 있었습니다.
+
+1. **렌더는 동기적이고 중단 불가능했다** — 시작하면 끝까지 갑니다.
+2. **모든 업데이트가 같은 우선순위였다** — 입력창 값 갱신과 리스트 필터링이 구분되지 않습니다.
+
+사용자가 느끼는 중요도는 전혀 다릅니다. 키 입력에 대한 반응은 즉시여야 하고, 리스트 갱신은 몇십 ms 늦어도 상관없습니다.
+
+> "급한 업데이트와 급하지 않은 업데이트를 React가 구분할 수 있게 하자."
+
+`useTransition`은 개발자가 "이 업데이트는 전환(transition)이다, 양보해도 된다"고 **의도를 선언**하는 API입니다.
+
+```tsx
+const [isPending, startTransition] = useTransition();
+
+const onChange = (e) => {
+  setInput(e.target.value);              // 긴급: 즉시 반영
+  startTransition(() => {
+    setQuery(e.target.value);            // 전환: 양보 가능
+  });
+};
+```
+
+## 내부 동작 방식
+
+### 레인(Lane)으로 우선순위를 표현한다
+
+React는 업데이트가 발생할 때 **lane**이라는 비트마스크를 붙입니다. 클릭·키 입력 같은 이벤트 안의 `setState`는 `SyncLane`/`InputContinuousLane`, `startTransition` 안의 `setState`는 `TransitionLane`을 받습니다.
+
+```
+setInput  → [InputContinuousLane]  ──┐
+setQuery  → [TransitionLane]       ──┴→ 스케줄러가 높은 레인부터 처리
+```
+
+`startTransition`의 실체는 단순합니다. 콜백 실행 동안 "현재 업데이트 우선순위"를 전환용으로 바꿔 두고, 그 사이에 호출된 `setState`가 낮은 레인을 받게 하는 것뿐입니다. 콜백 자체는 **동기적으로 즉시 실행**됩니다. 지연되는 것은 콜백이 아니라 그 결과로 생긴 렌더입니다.
+
+### 렌더를 쪼개고, 버린다
+
+레인이 나뉘어도 렌더가 중단 불가능하면 의미가 없습니다. Fiber 구조 덕분에 동시성 렌더링(concurrent rendering)은 컴포넌트 단위로 작업을 나누고 `shouldYield()`로 주기적으로 제어권을 브라우저에 돌려줍니다.
+
+```
+전환 렌더 진행 중 (리스트 3,000/5,000행 처리)
+   ↓ 사용자가 키 입력 → 긴급 업데이트 발생
+전환 렌더를 중단 → 긴급 렌더+커밋 먼저 → 전환 렌더를 처음부터 재시작
+```
+
+핵심은 **중단된 전환 렌더의 결과를 폐기**한다는 점입니다. 렌더 단계는 순수해야 한다는 규칙(그래서 StrictMode가 두 번 실행하기도 합니다)이 이 폐기를 안전하게 만들어 줍니다. DOM에 반영되기 전이므로 사용자는 중간 상태를 보지 못합니다.
+
+### isPending은 어디서 오는가
+
+`isPending`은 전환이 아직 커밋되지 않은 동안 `true`입니다. 이 값 자체가 **긴급 레인의 업데이트**라서 전환 시작 즉시 화면에 반영됩니다. 그래서 "리스트는 이전 결과를 유지한 채 로딩 표시만 먼저 띄우는" UX가 가능합니다.
+
+### Suspense와의 관계
+
+전환 안에서 컴포넌트가 suspend되면, React는 이미 보이는 화면을 Suspense fallback으로 **교체하지 않고** 이전 UI를 유지합니다. 새 UI가 준비될 때까지 기다렸다가 한 번에 커밋합니다. 라우팅 전환에서 흰 화면 대신 이전 페이지가 남아 있는 이유입니다.
+
+## 실제로 언제 쓰는가
+
+**적합한 경우:**
+- 입력은 즉시 반응해야 하는데, 그 입력으로 인한 **렌더 비용이 큰** 경우 (대형 리스트 필터, 차트, 복잡한 트리)
+- 탭 전환·페이지 이동처럼 무거운 화면으로 바뀌는 동안 이전 화면을 유지하고 싶은 경우
+- 호텔 검색 결과처럼 필터 변경 시 결과 영역만 늦게 갱신해도 되는 경우
+
+```tsx
+function Tabs() {
+  const [tab, setTab] = useState("overview");
+  const [isPending, startTransition] = useTransition();
+
+  return (
+    <>
+      <TabBar
+        onSelect={(t) => startTransition(() => setTab(t))}
+        pending={isPending}
+      />
+      <Suspense fallback={<Skeleton />}>
+        <TabPanel tab={tab} />
+      </Suspense>
+    </>
+  );
+}
+```
+
+**쓰지 않아도 되는 경우:**
+- 렌더 비용이 작아서 이미 충분히 빠른 경우 — 오히려 재시작 비용만 추가됩니다
+- 병목이 렌더가 아니라 네트워크 지연인 경우
+- state를 직접 소유하지 못해 `setState`를 감쌀 수 없는 경우 (`useDeferredValue` 영역)
+
+## 흔한 오해와 함정
+
+### 1. "비동기 작업을 백그라운드로 돌려 준다"
+
+전환은 스레드를 새로 만들지 않습니다. 렌더는 여전히 메인 스레드에서 돌고, **쪼개서 양보할 뿐**입니다. 렌더 한 컴포넌트 자체가 오래 걸리면 쪼갤 단위가 없어 여전히 멈춥니다.
+
+### 2. 전환 안에서 `await`를 쓴다
+
+```tsx
+// 잘못된 예
+startTransition(async () => {
+  const data = await fetchData();
+  setData(data);   // await 이후 호출은 전환으로 표시되지 않을 수 있음
+});
+
+// 안전한 예: await 이후의 setState도 감싼다
+startTransition(async () => {
+  const data = await fetchData();
+  startTransition(() => setData(data));
+});
+```
+
+React 19에서 async 전환을 지원하지만, `await` 이후의 상태 업데이트는 직접 다시 감싸야 하는 제약이 있습니다.
+
+### 3. 제어 입력(controlled input)의 값을 전환으로 감싼다
+
+```tsx
+// 잘못된 예: 입력값 자체가 낮은 우선순위가 되어 타이핑이 밀린다
+startTransition(() => setInput(e.target.value));
+
+// 올바른 예: 입력값은 긴급, 파생된 무거운 상태만 전환
+setInput(e.target.value);
+startTransition(() => setQuery(e.target.value));
+```
+
+입력값까지 전환으로 보내면 글자가 늦게 나타나거나 되돌아가 보입니다. **긴급과 전환을 분리**하는 것이 이 API의 핵심입니다.
+
+### 4. memo 없이 효과를 기대한다
+
+전환 렌더가 중단 가능해도, 매 렌더마다 5,000개 자식이 전부 다시 렌더링되면 총 비용은 줄지 않습니다. 무거운 자식에는 `React.memo`가 함께 필요한 경우가 많습니다.
+
+## 정리
+
+`useTransition`의 핵심은 **"모든 업데이트가 똑같이 급한 것은 아니다"** 를 React에 알려 주는 것입니다. 레인으로 우선순위를 나누고, 낮은 레인의 렌더는 중단·폐기할 수 있기에 입력 반응성을 지킬 수 있습니다.
+
+입력처럼 즉시 반응해야 하는 상태와, 그 결과로 생기는 무거운 렌더를 분리할 수 있을 때 쓰세요. 먼저 프로파일러로 병목이 렌더인지 확인하는 것을 권합니다.
