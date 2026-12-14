@@ -1,0 +1,137 @@
+---
+title: "App Router가 Pages Router를 대체한 이유: 페이지 단위 데이터 패칭의 한계"
+date: "2026-12-14"
+category: "nextjs"
+excerpt: "App Router는 새 폴더 구조가 아니라 '라우트 = 컴포넌트 트리'라는 모델로의 전환이다. Pages Router의 getServerSideProps가 왜 한계였는지, 레이아웃 중첩과 서버 컴포넌트가 그걸 어떻게 푸는지 정리했다."
+tags: ["Next.js", "App Router", "Pages Router", "Server Components", "Layouts"]
+readingTime: 7
+---
+
+## App Router가 존재하는 이유
+
+마이그레이션 문서를 처음 읽으면 `pages/`가 `app/`으로 바뀌고 파일명 규칙이 달라진 정도로 보인다. 그런데 이름만 바뀐 게 아니다. **데이터를 가져오는 단위가 "페이지"에서 "컴포넌트"로 이동했다.** 나머지 변화는 대부분 여기서 파생된다.
+
+Pages Router의 모델은 단순했다.
+
+```tsx
+// pages/hotels/[id].tsx
+export async function getServerSideProps({ params }) {
+  const hotel = await fetchHotel(params.id);
+  const reviews = await fetchReviews(params.id);
+  return { props: { hotel, reviews } };
+}
+
+export default function HotelPage({ hotel, reviews }) {
+  return <Hotel hotel={hotel} reviews={reviews} />;
+}
+```
+
+데이터 패칭은 **페이지 최상단 한 곳**에서만 일어난다. 그리고 그 결과를 props로 트리 아래로 내려보낸다. OTA 서비스처럼 한 화면에 숙소 정보, 리뷰, 추천, 가격 위젯이 섞여 있는 페이지에서는 이 구조가 금방 한계를 드러낸다.
+
+1. **Prop drilling** — 깊은 곳의 컴포넌트가 필요로 하는 데이터를 페이지가 전부 알고 내려줘야 한다.
+2. **가장 느린 요청이 전체를 막는다** — `getServerSideProps`가 끝나야 HTML이 나간다. 리뷰 API가 느리면 숙소 이름조차 보이지 않는다.
+3. **레이아웃이 상태를 못 지킨다** — 페이지 이동 시 `_app.tsx`의 공통 레이아웃도 같이 리렌더링된다. 사이드바 스크롤 위치, 열어둔 필터 같은 상태를 유지하려면 `getLayout` 패턴 같은 우회가 필요했다.
+4. **서버에서 쓴 코드도 번들에 실린다** — 페이지 컴포넌트는 서버와 클라이언트에서 모두 실행되므로, 전부 hydration 대상이다.
+
+> 문제는 "페이지"라는 단위가 너무 크다는 것이다.
+
+## 내부 동작 방식
+
+App Router는 URL을 **중첩된 세그먼트 트리**로 해석한다. `/dashboard/settings`는 파일 하나가 아니라 세그먼트별 컴포넌트가 겹쳐진 결과다.
+
+```
+app/
+├─ layout.tsx          ← 루트 레이아웃
+├─ dashboard/
+│   ├─ layout.tsx      ← 대시보드 레이아웃
+│   ├─ loading.tsx
+│   └─ settings/
+│       └─ page.tsx    ← 실제 페이지
+```
+
+```
+<RootLayout>
+  <DashboardLayout>
+    <Suspense fallback={<Loading />}>
+      <SettingsPage />
+    </Suspense>
+  </DashboardLayout>
+</RootLayout>
+```
+
+이 구조에서 세 가지가 가능해진다.
+
+**1. 레이아웃의 상태 유지.** `/dashboard/settings`에서 `/dashboard/profile`로 이동하면 바뀐 세그먼트(`page.tsx`)만 교체된다. 공통 레이아웃은 리마운트되지 않는다. 라우터가 "어디까지가 공통인가"를 파일 구조로 이미 알고 있기 때문이다.
+
+**2. 세그먼트별 독립 로딩.** 서버는 RSC payload를 세그먼트 단위로 만들고 스트림으로 내려보낸다. `loading.tsx`는 결국 해당 세그먼트를 감싸는 Suspense 경계다. 느린 세그먼트가 빠른 세그먼트를 막지 않는다.
+
+**3. 컴포넌트 단위 데이터 패칭.** 서버 컴포넌트는 `async`가 될 수 있어서, 데이터가 필요한 컴포넌트가 직접 가져온다.
+
+```tsx
+// app/hotels/[id]/page.tsx
+export default async function Page({ params }) {
+  const { id } = await params;
+  return (
+    <>
+      <HotelInfo id={id} />
+      <Suspense fallback={<ReviewsSkeleton />}>
+        <Reviews id={id} />
+      </Suspense>
+    </>
+  );
+}
+```
+
+`Reviews`가 느려도 `HotelInfo`는 먼저 나간다. 페이지 최상단에서 모든 걸 모아 내려주던 구조가 사라진 것이다. 같은 요청이 여러 컴포넌트에서 중복되는 문제는 `fetch` 메모이제이션과 `React.cache`가 흡수한다.
+
+또 하나. 서버 컴포넌트는 클라이언트 번들에 포함되지 않는다. 마크다운 파서나 날짜 라이브러리를 서버 컴포넌트에서만 쓰면 사용자에게 가는 JS가 늘지 않는다. Pages Router에서는 `getServerSideProps` 안의 코드만 서버 전용이었고, 컴포넌트는 예외 없이 양쪽에서 돌았다.
+
+## 실제로 언제 쓰는가
+
+**App Router가 확실히 이득인 경우:**
+- 중첩 레이아웃이 있는 서비스 (대시보드, 어드민, 예약 플로우)
+- 한 화면에 느린 데이터와 빠른 데이터가 섞여 있어 스트리밍이 효과적인 경우
+- 번들 크기가 병목이고, 서버 전용으로 둘 수 있는 코드가 많은 경우
+
+**굳이 서둘러 옮기지 않아도 되는 경우:**
+- 안정적으로 돌아가는 Pages Router 프로젝트 (Next.js는 `pages/`를 계속 지원하고 두 라우터는 공존 가능하다)
+- 클라이언트 상호작용이 대부분이라 서버 컴포넌트의 이점이 적은 화면
+- 서버 컴포넌트를 지원하지 않는 라이브러리 의존도가 높은 경우
+
+실무에서는 한 번에 갈아엎기보다 **새 라우트만 `app/`에 추가**하는 점진적 방식이 현실적이었다. 같은 경로가 `pages/`와 `app/` 양쪽에 있으면 빌드 에러가 나므로 경로 충돌만 주의하면 된다.
+
+## 흔한 오해와 함정
+
+**오해 1. "App Router는 항상 더 빠르다."**
+
+서버 컴포넌트와 스트리밍이 잠재력을 주는 것이지 자동으로 빨라지는 게 아니다. 컴포넌트마다 `await`를 직렬로 걸면 오히려 워터폴이 생긴다.
+
+```tsx
+// 수정 전: 직렬 워터폴
+const hotel = await fetchHotel(id);
+const reviews = await fetchReviews(id); // hotel이 끝나야 시작
+
+// 수정 후: 독립 요청은 병렬로
+const [hotel, reviews] = await Promise.all([
+  fetchHotel(id),
+  fetchReviews(id),
+]);
+```
+
+**오해 2. "`'use client'`는 그 컴포넌트만 클라이언트가 된다."**
+
+`'use client'`는 **모듈 경계**를 긋는다. 그 파일이 import하는 모든 것이 클라이언트 번들에 들어간다. 루트 근처에 붙이면 서버 컴포넌트의 이점을 통째로 잃는다. 경계는 가능한 한 트리의 말단(버튼, 폼, 인터랙티브 위젯)으로 내려야 한다.
+
+**오해 3. "레이아웃은 이동할 때마다 다시 실행된다."**
+
+반대다. 레이아웃은 리렌더링되지 않는다. 그래서 `layout.tsx`는 `searchParams`를 받지 못하고, 경로에 따라 바뀌는 값을 레이아웃에서 읽으려 하면 기대와 다르게 동작한다. 이동에 반응해야 하는 UI는 클라이언트 컴포넌트에서 `usePathname`으로 처리해야 한다.
+
+**오해 4. "캐싱이 기본으로 켜져 있어 편하다."**
+
+Next.js 버전에 따라 `fetch`의 기본 캐시 정책이 달랐다. 13~14에서는 기본이 캐시였다가 15부터 기본이 no-store로 바뀌었다. "왜 데이터가 갱신 안 되지?"의 상당수는 이 기본값을 모르고 생긴다. 버전을 확인하고, 의도를 코드에 명시하는 편이 안전하다.
+
+## 정리
+
+App Router의 핵심은 **"라우트를 페이지 하나가 아니라 중첩된 컴포넌트 트리로 본다"**는 것이다. 레이아웃 상태 유지, 세그먼트별 스트리밍, 컴포넌트 단위 패칭, 서버 전용 코드는 전부 이 모델의 결과다.
+
+중첩 레이아웃이 있거나 느린 데이터를 분리해 보여줘야 하는 화면이라면 이전할 가치가 크다. 그렇지 않다면 새 라우트부터 `app/`에 하나씩 얹어 보면서 판단하자.
