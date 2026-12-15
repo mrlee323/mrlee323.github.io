@@ -1,0 +1,107 @@
+---
+title: "Next.js: App Router가 Pages Router를 대체한 이유"
+date: "2026-12-15"
+category: "nextjs"
+excerpt: "App Router는 폴더 구조만 바꾼 게 아니라, 데이터 패칭과 렌더링의 경계를 '페이지 단위'에서 '컴포넌트 단위'로 옮긴 설계 전환입니다. Pages Router의 구조적 한계가 무엇이었는지 짚어봅니다."
+tags: ["Next.js", "App Router", "Server Components", "라우팅"]
+readingTime: 7
+---
+
+## App Router가 존재하는 이유
+
+Pages Router에서 데이터 패칭의 단위는 **페이지**였습니다. `getServerSideProps`나 `getStaticProps`는 페이지 최상단에서 한 번만 호출할 수 있고, 그 결과를 props로 컴포넌트 트리 아래로 내려보내야 했습니다.
+
+여행 상품 상세 페이지를 예로 들어보겠습니다. 상품 정보, 리뷰, 추천 상품, 재고가 한 화면에 있다면 전부 페이지 레벨에서 모아 가져와야 합니다. 이 구조에서 생기는 문제는 세 가지입니다.
+
+1. **Props drilling** — 깊은 곳의 컴포넌트가 필요한 데이터도 최상단에서 가져와 내려야 한다.
+2. **All-or-nothing 렌더링** — 가장 느린 쿼리가 끝나야 HTML 전체가 나간다.
+3. **하이드레이션 비용** — 정적 텍스트뿐인 컴포넌트도 JS 번들에 포함되고 클라이언트에서 다시 실행된다.
+
+> 문제의 본질은 "데이터를 가져오는 위치"와 "데이터를 쓰는 위치"가 강제로 분리된다는 점이었습니다.
+
+레이아웃도 같은 한계가 있었습니다. Pages Router의 `_app.tsx`는 전역 하나뿐이라, 페이지별 중첩 레이아웃은 `getLayout` 패턴 같은 관례로 우회해야 했고, 라우트 이동 시 레이아웃 상태 보존도 보장되지 않았습니다.
+
+## 내부 동작 방식
+
+App Router는 React Server Components(RSC) 위에 만들어졌습니다. 핵심 변화는 라우트 트리가 **중첩된 세그먼트 트리**로 모델링된다는 것입니다.
+
+```
+app/
+  layout.tsx          ← 루트 레이아웃
+  products/
+    layout.tsx        ← 중첩 레이아웃
+    [id]/
+      page.tsx
+      loading.tsx     ← Suspense fallback으로 변환
+      error.tsx       ← Error Boundary로 변환
+```
+
+Next.js는 이 파일 규약을 React 트리로 컴파일합니다. 개념적으로는 이런 모양입니다.
+
+```tsx
+<RootLayout>
+  <ProductsLayout>
+    <ErrorBoundary fallback={<Error />}>
+      <Suspense fallback={<Loading />}>
+        <Page />
+      </Suspense>
+    </ErrorBoundary>
+  </ProductsLayout>
+</RootLayout>
+```
+
+`loading.tsx`가 마법이 아니라 그냥 **Suspense 경계를 자동으로 삽입하는 규약**이라는 점이 중요합니다. 이 덕분에 느린 세그먼트만 스트리밍으로 나중에 채우고 나머지는 먼저 내보낼 수 있습니다.
+
+서버 컴포넌트는 HTML이 아니라 **RSC Payload**라는 직렬화된 트리로 렌더링됩니다. 클라이언트는 이 페이로드로 React 트리를 재구성하고, `"use client"`가 붙은 컴포넌트만 하이드레이션합니다. 서버 컴포넌트의 코드는 클라이언트 번들에 들어가지 않습니다.
+
+라우트 이동도 달라집니다. 중첩 레이아웃 덕분에 `/products/1`에서 `/products/2`로 이동할 때 **바뀐 세그먼트의 페이로드만** 요청하고, 공통 레이아웃은 리렌더링 없이 상태를 유지합니다.
+
+## 실제로 언제 쓰는가
+
+**App Router가 이득인 경우:**
+- 중첩 레이아웃이 많은 서비스 (대시보드, 예약 플로우)
+- 컴포넌트마다 독립적인 데이터를 가져오고, 느린 영역을 스트리밍하고 싶을 때
+- 클라이언트 JS 번들을 줄여야 하는 콘텐츠 중심 페이지
+
+**Pages Router를 유지해도 되는 경우:**
+- 안정적으로 돌아가는 기존 서비스이고 마이그레이션 이득이 불분명할 때
+- 클라이언트 전용 라이브러리 의존도가 매우 높을 때
+
+두 라우터는 한 프로젝트에서 공존할 수 있어서, 신규 라우트부터 `app/`에 추가하는 점진적 이전이 가능합니다.
+
+## 흔한 오해와 함정
+
+**1. "App Router = 전부 서버에서 렌더링"이 아니다**
+
+`app/` 아래 컴포넌트는 기본이 서버 컴포넌트일 뿐, 클라이언트 컴포넌트도 여전히 SSR됩니다. 차이는 "어디서 실행되는가"가 아니라 "클라이언트로 JS가 전송되는가"입니다.
+
+**2. 상태 훅을 쓰면 바로 에러가 난다**
+
+```tsx
+// 수정 전: 서버 컴포넌트에서 useState 사용 → 빌드 에러
+export default function Counter() {
+  const [n, setN] = useState(0);
+  return <button onClick={() => setN(n + 1)}>{n}</button>;
+}
+
+// 수정 후: 상호작용이 필요한 부분만 클라이언트로 분리
+"use client";
+export default function Counter() {
+  const [n, setN] = useState(0);
+  return <button onClick={() => setN(n + 1)}>{n}</button>;
+}
+```
+
+**3. 최상단에 `"use client"`를 붙이면 전부 클라이언트가 된다**
+
+`"use client"`는 해당 모듈과 **그 모듈이 import하는 모든 것**을 클라이언트 번들로 만드는 경계선입니다. 습관적으로 상위에 붙이면 서버 컴포넌트의 이점이 사라집니다. 경계는 가능한 한 트리의 말단(leaf)으로 내리는 편이 좋습니다.
+
+**4. 마이그레이션은 파일 이동이 아니다**
+
+`getServerSideProps`를 async 컴포넌트로 옮기는 건 쉽지만, 캐싱 기본값과 `useRouter`의 import 경로(`next/navigation`), 컨텍스트 Provider 위치 같은 **멘탈 모델** 변경이 진짜 비용입니다.
+
+## 정리
+
+App Router의 핵심은 **"데이터 패칭과 렌더링의 단위를 페이지에서 컴포넌트로 내린 것"** 입니다.
+
+중첩 레이아웃, 스트리밍, 번들 절감이 필요한 서비스라면 App Router가 구조적으로 유리합니다. 기존 서비스라면 신규 라우트부터 `app/`에 두어 한 경계씩 옮겨보세요.
