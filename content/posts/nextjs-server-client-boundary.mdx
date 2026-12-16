@@ -1,0 +1,139 @@
+---
+title: "Next.js: 서버/클라이언트 컴포넌트 경계, 'use client'는 컴포넌트가 아니라 모듈 그래프에 긋는 선이다"
+date: "2026-12-16"
+category: "nextjs"
+excerpt: "'use client'는 이 컴포넌트가 클라이언트에서 돈다는 표시가 아니라, 서버 모듈 그래프와 클라이언트 모듈 그래프를 나누는 경계선입니다. 경계가 번들과 직렬화에 어떤 영향을 주는지, 그리고 경계를 잘못 그었을 때의 함정을 짚습니다."
+tags: ["Next.js", "Server Components", "use client", "번들 크기"]
+readingTime: 7
+---
+
+## 경계가 존재하는 이유
+
+App Router 이전의 React는 모든 컴포넌트가 브라우저로 내려가는 JS 번들에 포함됐습니다. SSR을 써도 마찬가지였습니다. 서버에서 HTML을 먼저 그려줄 뿐, 같은 컴포넌트 코드가 다시 내려가 **hydration**을 했습니다. 마크다운 파서나 날짜 라이브러리를 서버에서만 쓰고 싶어도 번들에서 뺄 방법이 없었습니다.
+
+Server Components는 이 전제를 바꿉니다. 서버에서만 실행되고 **클라이언트 번들에 아예 포함되지 않는** 컴포넌트를 허용합니다. 그러면 자연스럽게 질문이 생깁니다.
+
+> "어디까지가 서버 코드이고, 어디서부터 브라우저로 가는가?"
+
+이 질문에 답하는 장치가 `'use client'` 지시어입니다. 컴포넌트 단위 옵션이 아니라 **경계 선언**입니다.
+
+## 내부 동작 방식
+
+### 모듈 그래프를 두 개로 나눈다
+
+번들러는 import 그래프를 따라갑니다. 기본값은 서버입니다. 서버 그래프를 따라가다가 `'use client'`가 선언된 파일을 만나면, 그 파일은 **클라이언트 엔트리**가 되고 그 파일이 import하는 모든 모듈이 클라이언트 번들로 들어갑니다.
+
+```
+page.tsx (server)
+ ├─ Header.tsx (server)
+ ├─ ProductList.tsx (server)
+ │    └─ AddToCart.tsx ('use client')   ← 경계
+ │         ├─ useCart.ts      → 클라이언트 번들
+ │         └─ formatPrice.ts  → 클라이언트 번들
+ └─ lib/db.ts (server)
+```
+
+핵심은 **경계 아래의 모든 것이 클라이언트가 된다**는 점입니다. `AddToCart`에서 import한 파일에 `'use client'`가 없어도 클라이언트 모듈입니다. 그래서 지시어는 경계 파일에만 쓰면 충분하고, 모든 파일에 뿌릴 필요가 없습니다.
+
+### 서버는 트리를 직렬화해서 보낸다
+
+서버 컴포넌트는 HTML이 아니라 **RSC Payload**라는 직렬화된 트리를 만듭니다. 서버 컴포넌트는 결과(렌더된 엘리먼트)로 풀려서 들어가고, 클라이언트 컴포넌트는 "이 번들 모듈의 이 export를, 이 props로 렌더하라"는 **참조(reference)**로 들어갑니다.
+
+```
+// 개념적인 payload
+["$", "div", null, {
+  children: [
+    ["$", "h1", null, { children: "상품 목록" }],
+    ["$", "$L1", null, { productId: 42 }]   // $L1 = AddToCart 모듈 참조
+  ]
+}]
+```
+
+여기서 중요한 제약이 나옵니다. 경계를 넘는 props는 **직렬화 가능해야** 합니다. 함수, 클래스 인스턴스, Symbol은 payload에 담을 수 없습니다. 서버에서 만든 `onClick` 핸들러를 클라이언트 컴포넌트에 넘기면 에러가 나는 이유입니다. (Server Action만 예외인데, 함수 자체가 아니라 서버의 엔드포인트 ID를 참조로 넘기기 때문입니다.)
+
+### children은 경계를 통과하는 구멍이다
+
+클라이언트 컴포넌트가 서버 컴포넌트를 **import**할 수는 없습니다. 그 순간 서버 컴포넌트가 클라이언트 그래프로 끌려오기 때문입니다. 하지만 **props로 받는 것**은 가능합니다.
+
+```tsx
+// Modal.tsx
+"use client";
+export function Modal({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return open ? <div className="modal">{children}</div> : null;
+}
+
+// page.tsx (server)
+<Modal>
+  <ServerRenderedContent />  {/* 서버에서 이미 렌더된 결과가 슬롯에 들어감 */}
+</Modal>
+```
+
+`ServerRenderedContent`는 서버에서 렌더가 끝난 결과로 payload에 들어가고, `Modal`은 그걸 자리만 잡아서 그립니다. Modal은 자식이 무엇인지 알 필요가 없습니다.
+
+## 실제로 언제 쓰는가
+
+경계는 **상호작용이 필요한 가장 작은 지점**에 긋는 것이 기본 원칙입니다.
+
+**클라이언트 경계가 필요한 경우:**
+- `useState`, `useEffect` 등 상태·생명주기 훅
+- `onClick`, `onChange` 같은 이벤트 핸들러
+- `window`, `localStorage` 같은 브라우저 API
+- 클라이언트 전용 라이브러리(차트, 에디터, 지도 등)
+
+**서버에 남겨도 되는 경우:**
+- DB·내부 API 조회 후 렌더만 하는 부분
+- 무거운 의존성(마크다운 파서, 포매터)을 쓰는 변환
+- 시크릿이 필요한 코드
+
+여행 상품 상세 페이지를 예로 들면, 상품 정보·리뷰 목록·약관은 서버에서 그리고, 날짜 선택기·수량 스텝퍼·찜 버튼처럼 상호작용이 있는 조각만 클라이언트로 뜯어냅니다. 페이지 전체에 `'use client'`를 붙이면 편하지만, 그 아래 import된 모든 것이 번들에 실립니다.
+
+## 흔한 오해와 함정
+
+### 1. "use client = 서버에서 렌더 안 한다"
+
+클라이언트 컴포넌트도 **초기 렌더는 서버에서 HTML로 생성**됩니다(SSR). 달라지는 건 그 코드가 번들에 포함되어 hydration된다는 점입니다. "서버 컴포넌트 vs 클라이언트 컴포넌트"는 "SSR vs CSR"과 다른 축입니다.
+
+### 2. 경계를 너무 위에 긋기
+
+```tsx
+// 수정 전: 레이아웃 전체가 클라이언트가 됨
+"use client";
+export default function ProductPage() {
+  const [qty, setQty] = useState(1);
+  return (
+    <>
+      <ProductDescription />   {/* 무거운 마크다운 렌더 → 번들에 포함 */}
+      <QtyStepper qty={qty} onChange={setQty} />
+    </>
+  );
+}
+
+// 수정 후: 상태가 필요한 부분만 분리
+export default function ProductPage() {
+  return (
+    <>
+      <ProductDescription />   {/* 서버에 유지 */}
+      <QtyStepper />           {/* 내부에서 'use client' */}
+    </>
+  );
+}
+```
+
+### 3. Provider 때문에 전부 클라이언트가 된다는 착각
+
+Context Provider는 클라이언트 컴포넌트여야 하지만, `children`으로 받으면 그 아래 서버 컴포넌트는 그대로 서버에 남습니다. Provider를 루트에 둔다고 앱 전체가 클라이언트가 되지는 않습니다.
+
+### 4. 서버 전용 코드가 새는 경우
+
+`lib/db.ts`를 클라이언트 컴포넌트가 import하면 DB 클라이언트와 시크릿 참조가 번들에 끌려갑니다. 서버 전용 모듈 최상단에 `import "server-only"`를 넣으면 클라이언트 그래프에서 import될 때 **빌드가 실패**해서 실수를 막아줍니다.
+
+### 5. 직렬화 불가능한 props
+
+`Date`는 되지만 클래스 인스턴스는 안 되고, 함수는 Server Action이 아니면 안 됩니다. 에러 메시지가 나기 전까지 모르는 경우가 많으니, 경계에 넘기는 props는 **plain 데이터**라고 생각하는 편이 안전합니다.
+
+## 정리
+
+`'use client'`의 핵심은 **"여기서부터 아래는 브라우저로 간다"는 모듈 그래프의 경계선**입니다.
+
+기본은 서버에 두고, 상태·이벤트·브라우저 API가 필요한 잎(leaf)에만 경계를 긋는 것이 번들과 데이터 접근 모두에서 유리합니다. 지금 프로젝트에서 `'use client'`가 파일 최상단 레이아웃에 붙어 있다면, 그 아래 import 목록부터 한번 확인해 보세요.
