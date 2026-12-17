@@ -1,0 +1,166 @@
+---
+title: "서버 컴포넌트에서의 데이터 패칭: useEffect 없이 await 하는 세계"
+date: "2026-12-17"
+category: "nextjs"
+excerpt: "서버 컴포넌트에서는 컴포넌트가 곧 async 함수다. 왜 클라이언트 패칭의 waterfall이 서버에서는 덜 아픈지, 요청 중복 제거(memoization)는 어떻게 동작하는지, 그리고 Promise.all을 빼먹으면 어떻게 느려지는지 정리했다."
+tags: ["Next.js", "Server Components", "Data Fetching", "Waterfall", "Streaming"]
+readingTime: 7
+---
+
+## 서버 컴포넌트에서 데이터를 직접 패칭하는 이유
+
+클라이언트 컴포넌트 시절의 데이터 패칭은 항상 같은 모양이었다.
+
+```tsx
+// 클라이언트 패칭
+function ProductPage({ id }: { id: string }) {
+  const [product, setProduct] = useState<Product | null>(null);
+
+  useEffect(() => {
+    fetch(`/api/products/${id}`).then(r => r.json()).then(setProduct);
+  }, [id]);
+
+  if (!product) return <Spinner />;
+  return <ProductView product={product} />;
+}
+```
+
+이 구조의 문제는 코드가 길다는 게 아니다. **순서**다.
+
+```
+브라우저: HTML 다운로드 → JS 다운로드/실행 → 렌더 → useEffect → /api 요청 → 응답 → 리렌더
+```
+
+데이터 요청은 JS가 다 실행된 뒤에야 시작된다. 그리고 서버 데이터는 사실 서버 가까이에 있는데, 브라우저를 한 바퀴 돌아서 가져온다.
+
+서버 컴포넌트는 이 순서를 뒤집는다. 컴포넌트가 서버에서 실행되니, DB나 내부 API를 **렌더 도중에 직접** 부르면 된다.
+
+```tsx
+// app/products/[id]/page.tsx
+export default async function ProductPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const product = await getProduct(id); // 서버에서 직접 await
+  return <ProductView product={product} />;
+}
+```
+
+`useEffect`도, 로딩 상태 `useState`도, API 라우트도 필요 없다. 여행 상품 상세 같은 페이지에서는 "첫 화면에 필요한 데이터가 HTML에 이미 들어있다"는 것 자체가 LCP에 직접 이득이다.
+
+## 내부 동작 방식
+
+### async 컴포넌트는 어떻게 렌더되나
+
+React는 서버에서 컴포넌트 트리를 렌더하다가 async 컴포넌트가 반환한 Promise를 만나면, 그 Promise가 resolve될 때까지 해당 서브트리를 **suspend**한다. 이 메커니즘은 Suspense와 같은 뿌리다.
+
+- `<Suspense>`가 위에 없으면: 이 컴포넌트가 끝날 때까지 응답 전체가 기다린다.
+- `<Suspense>`가 있으면: fallback을 먼저 스트리밍하고, 완료되면 나머지 HTML을 뒤따라 보낸다.
+
+```
+Suspense 없음:  [ ...데이터 대기... ] → HTML 전체 전송
+Suspense 있음:  [shell + fallback 전송] ...... [해당 영역 HTML 추가 전송]
+```
+
+즉 **패칭 위치와 Suspense 경계가 곧 사용자가 체감하는 로딩 순서**를 결정한다.
+
+### 같은 요청은 한 번만: request memoization
+
+레이아웃, 페이지, 하위 컴포넌트가 각자 같은 데이터를 필요로 하는 경우가 많다. 서버 컴포넌트는 props로 데이터를 내려받는 대신, 필요한 곳에서 각자 패칭하는 쪽을 권장한다. 그러면 중복 요청이 걱정된다.
+
+Next.js(React)는 **한 번의 서버 렌더 요청 동안** 같은 URL + 옵션의 `fetch`를 자동으로 합친다. `fetch`가 아닌 DB 호출은 React의 `cache()`로 같은 효과를 낸다.
+
+```ts
+// lib/products.ts
+import { cache } from "react";
+
+export const getProduct = cache(async (id: string) => {
+  return db.product.findUnique({ where: { id } });
+});
+```
+
+`generateMetadata`와 페이지가 둘 다 `getProduct(id)`를 호출해도 쿼리는 한 번이다. 여기서 중요한 건 이 메모이제이션의 **수명이 요청 하나**라는 점이다. 요청이 끝나면 사라진다. 요청 간 캐시(Data Cache)는 별개의 레이어다.
+
+## 실제로 언제 쓰는가
+
+### 독립적인 요청은 병렬로
+
+서버 컴포넌트에서 가장 흔한 성능 실수는 순차 await다.
+
+```tsx
+// 수정 전: waterfall
+const product = await getProduct(id);
+const reviews = await getReviews(id);     // product가 끝나야 시작
+const related = await getRelated(id);     // reviews가 끝나야 시작
+
+// 수정 후: 병렬
+const [product, reviews, related] = await Promise.all([
+  getProduct(id),
+  getReviews(id),
+  getRelated(id),
+]);
+```
+
+세 요청이 각각 200ms면 앞은 600ms, 뒤는 200ms다. 서버에서는 DB와 가까워서 한 번이 빠르니 waterfall이 덜 아프긴 하다. 하지만 "덜 아프다"는 것이지 "없다"는 게 아니다.
+
+### 진짜 의존성이 있으면 컴포넌트를 쪼개 스트리밍
+
+`reviews`가 `product`의 결과에 의존한다면 순차는 불가피하다. 이때는 느린 쪽을 별도 컴포넌트로 빼서 Suspense로 감싼다.
+
+```tsx
+export default async function Page({ params }) {
+  const { id } = await params;
+  const product = await getProduct(id);
+
+  return (
+    <>
+      <ProductView product={product} />
+      <Suspense fallback={<ReviewsSkeleton />}>
+        <Reviews productId={product.id} />
+      </Suspense>
+    </>
+  );
+}
+```
+
+핵심 정보(상품명, 가격)는 먼저 보이고, 리뷰는 준비되는 대로 들어온다. 전체를 빠르게 만들지 못해도 **중요한 부분을 먼저 보여줄 수는 있다.**
+
+### 클라이언트 패칭이 여전히 맞는 경우
+
+- 사용자 입력에 따라 계속 바뀌는 데이터 (자동완성, 필터 변경)
+- 폴링, 실시간 갱신
+- 낙관적 업데이트가 필요한 상호작용
+
+이럴 땐 TanStack Query 같은 클라이언트 도구가 낫다. 서버 패칭은 "초기 데이터", 클라이언트 패칭은 "상호작용 이후의 데이터"로 나누면 대체로 맞다.
+
+## 흔한 오해와 함정
+
+### 1. "서버 컴포넌트에서 패칭하면 알아서 빠르다"
+
+Suspense 없이 느린 요청을 페이지 최상단에서 await하면, 그 요청이 끝날 때까지 사용자는 빈 화면(또는 이전 페이지)을 본다. 클라이언트 스피너보다 오히려 나쁠 수 있다. **느린 데이터는 반드시 경계를 나눠라.**
+
+### 2. 레이아웃과 페이지는 병렬로 렌더되지만, 그 안은 아니다
+
+레이아웃과 페이지는 서로를 기다리지 않는다. 하지만 한 컴포넌트 안의 `await`는 그 아래 자식 렌더를 막는다. 부모가 await 중이면 자식의 패칭은 **부모가 끝난 뒤에야** 시작된다. 부모-자식 체인이 깊을수록 waterfall이 숨어 있다.
+
+```tsx
+// 자식의 패칭이 부모의 await 뒤로 밀린다
+async function Parent() {
+  const a = await getA();      // 여기서 막힘
+  return <Child a={a} />;      // Child 내부 패칭은 이후에 시작
+}
+```
+
+자식이 부모 데이터에 의존하지 않는다면 부모에서 데이터를 미리 시작(`const p = getA()`)하고 필요한 곳에서 await하거나, 구조 자체를 평평하게 만든다.
+
+### 3. 서버 데이터를 클라이언트 컴포넌트에 그대로 넘기기
+
+서버에서 패칭한 객체를 props로 클라이언트 컴포넌트에 넘기면, 그 값은 **직렬화되어 HTML과 RSC payload에 실린다.** 필요 없는 필드까지 통째로 넘기면 페이로드가 커지고, 민감한 필드가 노출될 수도 있다. DTO로 필요한 필드만 골라 넘기자.
+
+### 4. 캐싱 동작을 버전마다 다르게 기억하기
+
+`fetch`의 기본 캐시 동작은 Next.js 버전에 따라 달랐다. 14에서는 기본이 캐시됨, 15부터는 기본이 캐시되지 않음이다. 캐시를 기대하든 기대하지 않든 **옵션을 명시**하는 쪽이 안전하다. 이 부분은 캐시 레이어 글에서 더 자세히 다룬다.
+
+## 정리
+
+서버 컴포넌트 패칭의 핵심은 **"데이터가 있는 곳에서, 렌더 도중에, 필요한 컴포넌트가 직접 가져온다"** 는 것이다.
+
+독립적인 요청은 `Promise.all`로 병렬화하고, 느린 데이터는 Suspense 경계로 분리해 스트리밍하자. 초기 데이터는 서버에서, 상호작용 이후의 데이터는 클라이언트에서 가져오는 분업이 가장 무난하다. 지금 프로젝트의 페이지 상단에 `await`가 몇 줄 쌓여 있는지 한번 세어보면, 숨은 waterfall이 보일 것이다.
