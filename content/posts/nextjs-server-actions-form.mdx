@@ -1,0 +1,166 @@
+---
+title: "Server Actions: 함수 호출처럼 보이는 HTTP POST의 정체"
+date: "2026-12-18"
+category: "nextjs"
+excerpt: "Server Actions는 서버 함수를 직접 부르는 마법이 아니라, 빌드 타임에 생성된 액션 ID와 POST 요청으로 이루어진 RPC입니다. 왜 이런 설계인지, 내부에서 무슨 일이 일어나는지, 어디서 사고가 나는지 정리합니다."
+tags: ["Next.js", "Server Actions", "RPC", "Progressive Enhancement"]
+readingTime: 7
+---
+
+## Server Actions가 존재하는 이유
+
+예전 Next.js에서 폼 하나를 제출하려면 이런 작업이 필요했습니다.
+
+1. `app/api/xxx/route.ts` 또는 `pages/api/xxx.ts` 작성
+2. 클라이언트에서 `fetch('/api/xxx', { method: 'POST', body })`
+3. 로딩/에러 상태 `useState`로 관리
+4. 성공 후 목록 재조회 또는 캐시 무효화
+
+엔드포인트 정의, 직렬화, 타입 공유, 상태 관리가 전부 **수동 배선**이었습니다. 특히 OTA 서비스처럼 예약 변경, 문의 접수, 쿠폰 등록 같은 mutation이 많은 화면에서는 이 보일러플레이트가 그대로 비용이 됩니다.
+
+Server Actions의 목표는 두 가지입니다.
+
+- mutation을 **함수 하나**로 선언하고, 엔드포인트 배선은 프레임워크가 맡는다
+- JS가 로드되기 전에도 **네이티브 `<form>`으로 동작**한다 (Progressive Enhancement)
+
+> Server Actions는 "서버 함수를 직접 호출한다"가 아니라 "RPC 배선을 자동화한다"에 가깝습니다.
+
+## 내부 동작 방식
+
+`'use server'`를 붙이면 빌드 때 컴파일러가 이 함수를 **서버 번들에만 남기고**, 클라이언트에는 참조(reference)만 넘깁니다.
+
+```
+[빌드 타임]
+  async function createBooking() {...}   ← 'use server'
+        │
+        ├─ 서버 번들: 실제 함수 + 암호화된 액션 ID 등록
+        └─ 클라이언트 번들: { $$id: "a1b2c3...", bound: [...] } 참조만 포함
+
+[런타임]
+  <form action={createBooking}>
+        │ submit
+        ▼
+  POST /현재-페이지-경로
+  헤더: Next-Action: a1b2c3...
+  바디: FormData (또는 React Flight 직렬화된 인자)
+        │
+        ▼
+  서버가 ID로 함수 조회 → 실행 → 결과를 Flight 포맷으로 응답
+        │
+        ▼
+  응답에 갱신된 RSC payload 포함 → 클라이언트가 화면 갱신
+```
+
+핵심 포인트는 세 가지입니다.
+
+**1. 별도 API 경로가 없습니다.** 요청은 현재 페이지 URL로 가는 POST이고, `Next-Action` 헤더의 ID로 어떤 함수를 실행할지 결정합니다.
+
+**2. 응답이 데이터만이 아닙니다.** 액션 안에서 `revalidatePath`나 `revalidateTag`를 호출하면, 같은 응답에 **갱신된 RSC payload**가 실려 옵니다. 그래서 mutation 직후 별도 재조회 요청 없이 화면이 바뀝니다. 왕복 한 번으로 "변경 + 화면 갱신"이 끝나는 것이 `fetch` 직접 호출 방식과의 가장 큰 차이입니다.
+
+**3. 인자는 직렬화됩니다.** `<form action={fn}>`이면 `FormData`가 그대로 전달되고, `fn(arg1, arg2)`처럼 직접 호출하면 React의 Flight 직렬화 규칙(함수·클래스 인스턴스 불가)을 따릅니다.
+
+### 왜 Progressive Enhancement가 되는가
+
+`<form action={serverAction}>`은 JS 로드 전에는 일반 HTML 폼 제출로 동작합니다. 서버가 처리하고 새 페이지를 돌려주면 끝입니다. 하이드레이션이 끝난 뒤에는 React가 submit을 가로채 `fetch`로 처리하고, 페이지 전환 없이 RSC payload만 반영합니다.
+
+느린 모바일 네트워크에서 하이드레이션 전에 버튼을 눌러도 요청이 유실되지 않는다는 점은 여행 서비스처럼 이동 중 사용이 많은 환경에서 의미가 큽니다.
+
+## 실제로 언제 쓰는가
+
+```tsx
+// app/booking/actions.ts
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+const schema = z.object({ bookingId: z.string(), memo: z.string().max(200) });
+
+export async function updateMemo(prevState: unknown, formData: FormData) {
+  const parsed = schema.safeParse(Object.fromEntries(formData));
+  if (!parsed.success) return { error: "입력값이 올바르지 않습니다." };
+
+  await db.booking.update(parsed.data); // 인증/권한 검사 포함 가정
+  revalidatePath("/booking");
+  return { error: null };
+}
+```
+
+```tsx
+// app/booking/MemoForm.tsx
+"use client";
+import { useActionState } from "react";
+import { useFormStatus } from "react-dom";
+import { updateMemo } from "./actions";
+
+function Submit() {
+  const { pending } = useFormStatus();
+  return <button disabled={pending}>저장</button>;
+}
+
+export function MemoForm({ bookingId }: { bookingId: string }) {
+  const [state, action] = useActionState(updateMemo, { error: null });
+  return (
+    <form action={action}>
+      <input type="hidden" name="bookingId" value={bookingId} />
+      <textarea name="memo" />
+      {state.error && <p>{state.error}</p>}
+      <Submit />
+    </form>
+  );
+}
+```
+
+**적합한 경우:**
+- 폼 제출, 좋아요, 설정 변경처럼 **UI에서 발생하는 mutation**
+- 변경 직후 서버 데이터 기반 화면을 갱신해야 하는 경우
+- JS 로드 전에도 동작해야 하는 핵심 폼
+
+**Route Handler가 나은 경우:**
+- 외부 시스템(웹훅, 모바일 앱, 서드파티)이 호출하는 엔드포인트
+- 캐시 가능한 GET API, 스트리밍 응답
+- 명시적인 HTTP 계약(상태 코드, 버저닝)이 필요한 경우
+
+## 흔한 오해와 함정
+
+### 1. "서버 함수니까 안전하다"
+
+Server Action은 **공개된 POST 엔드포인트**입니다. 액션 ID만 알면 누구나 직접 호출할 수 있습니다. 페이지에서 버튼을 숨겨도 소용없습니다.
+
+```ts
+// 수정 전: UI에서 관리자만 버튼을 보여주니 괜찮다고 가정
+export async function deleteCoupon(id: string) {
+  await db.coupon.delete(id);
+}
+
+// 수정 후: 액션 안에서 매번 인증·권한·입력 검증
+export async function deleteCoupon(id: string) {
+  const session = await getSession();
+  if (session?.role !== "admin") throw new Error("Forbidden");
+  await db.coupon.delete(z.string().uuid().parse(id));
+}
+```
+
+액션은 Route Handler와 똑같이 **인증, 권한, 입력 검증을 함수 안에서** 해야 합니다.
+
+### 2. 클로저로 캡처한 값은 클라이언트를 거친다
+
+서버 컴포넌트 안에서 인라인으로 액션을 정의하면 캡처한 변수가 클라이언트로 갔다가 돌아옵니다. Next.js는 이 값을 암호화해서 변조를 막지만, **민감한 값을 클로저로 캡처하는 설계 자체**는 피하는 편이 좋습니다. 필요한 값은 액션 안에서 서버 측으로 다시 조회하세요.
+
+### 3. 병렬 실행을 기대하기 쉽다
+
+Next.js는 Server Actions를 클라이언트에서 **순차적으로 큐잉**해서 처리합니다. 한 화면에서 여러 액션을 동시에 던져도 병렬로 실행되지 않습니다. 데이터 조회를 액션으로 만들면 워터폴이 생기는 이유입니다. 조회는 서버 컴포넌트나 GET Route Handler로 하고, 액션은 mutation 전용으로 쓰세요.
+
+### 4. 에러는 throw보다 반환값으로
+
+예상 가능한 실패(검증 오류, 중복 등)를 `throw`하면 Error Boundary로 올라가 화면이 통째로 바뀔 수 있습니다. 예상 가능한 에러는 `{ error }` 형태로 **반환**하고, 진짜 예외만 throw 하는 편이 UX에 안전합니다.
+
+### 5. revalidate를 잊으면 화면이 안 바뀐다
+
+액션이 DB를 바꿨어도 캐시된 서버 컴포넌트 결과는 그대로입니다. `revalidatePath`/`revalidateTag` 또는 `redirect`가 없으면 사용자는 "저장했는데 안 바뀌는" 화면을 봅니다. 캐시 이야기는 별도 포스트에서 다룹니다.
+
+## 정리
+
+Server Actions의 핵심은 **"액션 ID 기반 POST RPC + 응답에 실려 오는 화면 갱신"** 입니다.
+
+UI에서 발생하는 mutation과 폼 제출에는 Server Actions가 보일러플레이트를 크게 줄여 줍니다. 반대로 외부 클라이언트가 호출하는 API나 조회용 요청은 Route Handler가 맞습니다. 어느 쪽이든 **공개 엔드포인트라는 사실을 잊지 말고** 액션 첫 줄에 인증과 검증을 두세요.
