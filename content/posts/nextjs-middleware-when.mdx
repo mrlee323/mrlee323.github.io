@@ -1,0 +1,142 @@
+---
+title: "Middleware와 Edge 실행: 요청이 페이지에 닿기 전에 일어나는 일"
+date: "2026-12-19"
+category: "nextjs"
+excerpt: "Middleware는 라우트 핸들러 앞단에서 모든 요청을 가로채는 훅입니다. 왜 Node.js가 아닌 Edge 런타임에서 돌도록 설계됐는지, 그 제약이 무엇을 할 수 있고 없게 만드는지 정리합니다."
+tags: ["Next.js", "Middleware", "Edge Runtime", "인증"]
+readingTime: 7
+---
+
+## Middleware가 존재하는 이유
+
+로그인하지 않은 사용자를 `/mypage`에서 `/login`으로 보내는 일을 생각해 봅시다. 페이지 컴포넌트마다 `if (!session) redirect("/login")`을 넣을 수도 있습니다. 하지만 이 방식에는 한계가 있습니다.
+
+1. **이미 렌더링이 시작된 뒤에 판단한다** — 레이아웃, 데이터 패칭이 일부 실행된 뒤에야 리다이렉트됩니다.
+2. **정적 페이지는 요청마다 코드를 실행할 수 없다** — CDN에 캐시된 HTML은 애초에 우리 코드를 거치지 않습니다.
+3. **누락이 생긴다** — 페이지가 늘어날수록 가드를 빼먹는 곳이 생깁니다.
+
+Middleware는 이 문제를 "**캐시와 렌더링보다 앞에서, 모든 요청에 대해 한 번 실행되는 코드**"로 풀었습니다.
+
+> 요청이 렌더링 파이프라인에 들어가기 전에 응답을 바꿀 수 있는가?
+
+## 내부 동작 방식
+
+### 요청 흐름에서의 위치
+
+```
+[클라이언트 요청]
+      ↓
+[Middleware]  ← headers/redirects 이후, 캐시·라우팅 이전
+      ↓
+[정적 파일 / 캐시 조회 / 라우트 매칭]
+      ↓
+[서버 컴포넌트 렌더링 or Route Handler]
+```
+
+Middleware는 `NextResponse`를 반환해 세 가지 일을 할 수 있습니다.
+
+```ts
+// middleware.ts
+import { NextResponse, type NextRequest } from "next/server";
+
+export function middleware(req: NextRequest) {
+  const token = req.cookies.get("session")?.value;
+
+  if (!token) {
+    return NextResponse.redirect(new URL("/login", req.url)); // 1. 응답 종료
+  }
+  if (req.nextUrl.pathname.startsWith("/old")) {
+    return NextResponse.rewrite(new URL("/new", req.url)); // 2. 내부 경로 교체
+  }
+  const res = NextResponse.next(); // 3. 통과 (헤더/쿠키 수정 가능)
+  res.headers.set("x-request-id", crypto.randomUUID());
+  return res;
+}
+
+export const config = { matcher: ["/mypage/:path*", "/old/:path*"] };
+```
+
+### 왜 Edge 런타임인가
+
+Middleware는 **모든 요청 앞에** 붙습니다. 이 코드가 느리면 사이트 전체가 느려집니다. 그래서 Next.js는 Middleware를 사용자와 가까운 엣지에서, 콜드 스타트가 거의 없는 경량 런타임으로 실행하도록 설계했습니다.
+
+Edge 런타임은 Node.js가 아니라 **V8 isolate** 위에서 Web 표준 API(`fetch`, `Request`, `Response`, `crypto`, `URL`)만 제공하는 환경입니다. 프로세스 하나를 띄우는 대신 isolate를 띄우므로 시작 비용이 수 ms 수준입니다. 대신 대가가 있습니다.
+
+| | Edge 런타임 | Node.js 런타임 |
+|---|---|---|
+| 시작 비용 | 매우 작음 | 상대적으로 큼 |
+| 사용 가능 API | Web 표준 | Node 전체 (`fs`, `net` 등) |
+| 번들 크기 제한 | 있음 (플랫폼별 1~4MB 수준) | 사실상 없음 |
+| 네이티브 모듈 | 불가 | 가능 |
+
+`matcher`는 이 비용을 줄이는 장치이기도 합니다. 정적 에셋(`_next/static`, 이미지)까지 Middleware를 태우는 건 낭비이므로 경로를 좁혀야 합니다.
+
+## 실제로 언제 쓰는가
+
+Middleware가 잘 맞는 일은 **요청 정보만으로 빠르게 판단할 수 있는 일**입니다.
+
+- 쿠키 존재 여부 기반의 낙관적 인증 가드 (리다이렉트)
+- 국가/언어 감지 후 `/ko`, `/en` 로 rewrite (i18n)
+- A/B 테스트 버킷 쿠키 할당과 variant rewrite
+- 봇 차단, 간단한 rate limit 헤더
+- 요청 ID, 보안 헤더 주입
+
+여행/OTA 서비스라면 접속 국가·통화에 따라 `/ko-KR`, `/ja-JP` 로 보내는 로케일 라우팅이 대표적인 사례입니다. 이 판단은 헤더(`Accept-Language`, `x-vercel-ip-country`)만으로 끝나고, DB가 필요 없습니다.
+
+**쓰지 않는 게 나은 경우:**
+
+- DB를 조회해야 하는 권한 검증
+- 무거운 연산, 외부 API 여러 번 호출
+- 응답 본문을 만들어야 하는 비즈니스 로직 (Route Handler의 역할)
+
+## 흔한 오해와 함정
+
+### 1. "Middleware 인증이면 충분하다"
+
+Middleware는 **우회 가능한 지점이 있습니다.** 2025년 공개된 `x-middleware-subrequest` 헤더 취약점(CVE-2025-29927)처럼, Middleware만 믿고 있던 앱은 인증이 통째로 뚫렸습니다. 취약점이 아니더라도 Server Action이나 Route Handler는 matcher 범위 밖일 수 있습니다.
+
+```ts
+// 수정 전: Middleware만 믿는다
+export default async function Page() {
+  return <Secret />;
+}
+
+// 수정 후: 데이터에 접근하는 지점에서 다시 검증한다
+export default async function Page() {
+  const session = await verifySession(); // DAL(Data Access Layer)에서 검증
+  if (!session) redirect("/login");
+  return <Secret />;
+}
+```
+
+Middleware는 **UX를 위한 1차 필터**, 진짜 인가는 **데이터에 가까운 곳**에서 합니다.
+
+### 2. Node API를 그냥 쓰려는 시도
+
+`jsonwebtoken`, `bcrypt`, `fs`, 일부 ORM은 Edge에서 동작하지 않습니다. JWT 검증은 Web Crypto 기반인 `jose` 같은 라이브러리를 써야 합니다. (Next.js 15.5부터 Node.js 런타임 Middleware가 stable이 되어 선택지가 생겼지만, 그만큼 Edge의 이점은 포기하는 것입니다.)
+
+### 3. matcher를 안 걸어서 전 요청이 Middleware를 탄다
+
+```ts
+// 수정 전: 이미지·정적 파일까지 전부 실행
+export const config = {};
+
+// 수정 후: 정적 에셋 제외
+export const config = {
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:png|jpg|svg)$).*)"],
+};
+```
+
+### 4. 리다이렉트 루프
+
+`/login`도 matcher에 포함된 채로 "토큰 없으면 `/login`으로 리다이렉트"하면 무한 루프에 빠집니다. 보호 경로를 명시적으로 좁히거나 예외 경로를 먼저 통과시켜야 합니다.
+
+### 5. 요청 간 상태를 모듈 변수에 저장
+
+Edge isolate는 언제든 재생성되고 리전마다 따로 존재합니다. 모듈 스코프 변수는 카운터나 세션 저장소로 쓸 수 없습니다. 상태는 KV/Redis 같은 외부 저장소에 두어야 합니다.
+
+## 정리
+
+Middleware의 핵심은 **"렌더링과 캐시 앞에서 모든 요청을 싸게 가로채는 Edge 훅"** 입니다.
+
+리다이렉트, rewrite, 헤더 주입처럼 요청 정보만으로 끝나는 가벼운 일에 쓰고, DB가 필요한 인가나 무거운 로직은 서버 컴포넌트·Route Handler 쪽으로 보내세요. 지금 프로젝트의 `middleware.ts`가 무엇을 하고 있는지, 그 중 Edge에 어울리지 않는 일이 없는지 한 번 점검해 보시길 권합니다.
