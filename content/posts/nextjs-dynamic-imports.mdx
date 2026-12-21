@@ -1,0 +1,140 @@
+---
+title: "Next.js: dynamic import 패턴 — 번들을 쪼개는 것보다 중요한 '언제 불러오느냐'"
+date: "2026-12-21"
+category: "nextjs"
+excerpt: "dynamic import는 번들 크기를 줄이는 도구가 아니라 코드를 로드하는 시점을 옮기는 도구입니다. 번들러가 청크를 나누는 원리와 서버/클라이언트 컴포넌트에서의 차이를 알면 어디에 써야 이득인지 보입니다."
+tags: ["Next.js", "dynamic import", "코드 스플리팅", "번들 최적화"]
+readingTime: 7
+---
+
+## dynamic import가 존재하는 이유
+
+정적 `import`는 빌드 타임에 의존성 그래프를 확정합니다. 번들러는 진입점에서 `import` 문을 따라가며 모든 모듈을 하나의 그래프로 묶고, 그 결과가 초기 번들이 됩니다. 사용자가 한 번도 열지 않을 모달, 차트 라이브러리, 에디터도 `import` 한 줄이면 첫 화면 JS에 들어갑니다.
+
+문제는 번들 크기 자체보다 **비용이 발생하는 시점**입니다. JS는 내려받고, 파싱하고, 실행해야 합니다. 모바일 저사양 기기에서는 다운로드보다 파싱·실행이 더 비싼 경우도 많습니다. 여행 서비스의 예약 페이지에서 지도 SDK나 날짜 선택 라이브러리가 첫 렌더에 필요 없는데도 초기 번들에 있다면, 사용자는 쓰지도 않을 코드의 비용을 먼저 냅니다.
+
+`import()`는 이 시점을 런타임으로 미룹니다. 그래서 핵심은 "쪼갠다"가 아니라 **"필요해질 때까지 미룬다"** 입니다.
+
+## 내부 동작 방식
+
+### import()는 청크 경계다
+
+번들러(webpack, Turbopack)는 `import("./Chart")`를 만나면 해당 모듈과 그 하위 의존성을 별도 **청크(chunk)** 로 분리합니다. 코드에는 청크를 로드하는 런타임 호출이 남고, 이 호출은 Promise를 반환합니다.
+
+```
+[초기 번들] ── 실행 중 import("./Chart") 호출
+                    ↓
+        [청크 파일 요청 (script 태그 삽입)]
+                    ↓
+        [다운로드 → 파싱 → 모듈 실행]
+                    ↓
+              Promise resolve → 모듈 객체
+```
+
+이미 로드한 청크는 레지스트리에 캐시되므로 두 번째 호출은 네트워크 없이 resolve됩니다.
+
+### next/dynamic은 React.lazy + Suspense의 래퍼다
+
+`next/dynamic`은 내부적으로 `import()`를 감싸 로딩 상태를 처리합니다. 컴포넌트가 로드되기 전에는 `loading` 옵션의 UI를 보여줍니다.
+
+```tsx
+// src/features/booking/MapSection.tsx
+import dynamic from "next/dynamic";
+
+const Map = dynamic(() => import("./Map"), {
+  loading: () => <MapSkeleton />,
+  ssr: false,
+});
+```
+
+Next.js 13 이후 App Router에서는 `React.lazy`와 `<Suspense>`를 직접 써도 되고, `next/dynamic`이 하던 일의 상당 부분을 대체할 수 있습니다. 다만 `next/dynamic`은 SSR 시점에 청크 정보를 추적해 **서버가 렌더한 HTML에 필요한 청크의 preload를 함께 넣어주는** 역할이 있어, 서버 렌더되는 동적 컴포넌트에서는 여전히 의미가 있습니다.
+
+### ssr: false는 무엇을 바꾸는가
+
+`ssr: false`는 서버 렌더 대상에서 해당 컴포넌트를 제외합니다. 서버 HTML에는 `loading` UI만 들어가고, 하이드레이션 이후 클라이언트에서 청크를 로드해 교체합니다.
+
+즉 `window`, `document`에 의존하는 라이브러리를 쓸 때의 우회책이면서, 동시에 **서버 HTML에서 해당 영역이 비어 있게 된다**는 뜻입니다. SEO나 LCP에 걸리는 영역에 쓰면 오히려 손해입니다.
+
+### 서버 컴포넌트에서의 차이
+
+서버 컴포넌트에서 `import`는 클라이언트 번들에 영향을 주지 않습니다. 서버에서만 실행되기 때문입니다. 따라서 서버 컴포넌트에서 무거운 모듈을 `dynamic`으로 감쌀 이유는 대부분 없습니다. 최적화 대상은 **`"use client"` 경계 아래에 있는 코드**입니다. 클라이언트 컴포넌트가 정적으로 import한 모듈만 브라우저로 내려가기 때문입니다.
+
+또한 `ssr: false`는 클라이언트 컴포넌트 안에서만 쓸 수 있습니다. 서버 컴포넌트에서 선언하면 오류가 납니다. 서버/클라이언트 경계를 이해하고 있어야 하는 이유입니다.
+
+## 실제로 언제 쓰는가
+
+기준은 단순합니다. **첫 인터랙션 이전에 필요하지 않고, 크기가 의미 있는 코드**입니다.
+
+- **조건부로만 열리는 UI**: 모달, 드로어, 바텀시트. 열릴 때 로드하면 됩니다.
+- **무거운 라이브러리**: 차트, 리치 텍스트 에디터, 지도 SDK, PDF 뷰어.
+- **브라우저 전용 모듈**: `window`에 의존해 서버 렌더가 불가능한 위젯.
+- **폴드 아래 영역**: 스크롤해야 보이는 섹션. `IntersectionObserver`로 진입 시점에 로드할 수 있습니다.
+
+컴포넌트가 아닌 **라이브러리 함수**도 대상입니다.
+
+```tsx
+// src/features/report/ExportButton.tsx
+"use client";
+
+async function handleExport() {
+  const { exportToXlsx } = await import("@/lib/export-xlsx");
+  exportToXlsx(rows);
+}
+```
+
+버튼을 누르는 순간에만 필요한 코드를 이벤트 핸들러 안에서 불러오는 패턴입니다. 컴포넌트 단위보다 이쪽이 더 큰 절감으로 이어지는 경우가 많습니다.
+
+### 사용자 의도를 예측해 미리 로드하기
+
+미룬다고 해서 클릭 후 로딩을 기다리게 할 필요는 없습니다. hover나 focus 시점에 `import()`를 미리 호출하면 청크가 캐시되어, 클릭 시점에는 즉시 열립니다.
+
+```tsx
+// src/features/booking/OpenCalendarButton.tsx
+const loadCalendar = () => import("./Calendar");
+
+<button onMouseEnter={loadCalendar} onFocus={loadCalendar} onClick={open}>
+  날짜 선택
+</button>
+```
+
+## 흔한 오해와 함정
+
+### 1. 동적 import하면 무조건 빨라진다
+
+청크가 늘어나면 요청도 늘어납니다. 작은 컴포넌트를 쪼개면 네트워크 왕복 비용이 절감분보다 커질 수 있습니다. 또한 필요한 순간에 로드하면 **로딩 지연이 사용자 인터랙션 뒤로 이동**할 뿐입니다. 절대 비용을 없애는 게 아니라 옮기는 것입니다.
+
+### 2. 첫 화면에 보이는 컴포넌트를 dynamic으로 감싼다
+
+```tsx
+// 수정 전: 히어로 영역을 dynamic으로 분리
+const Hero = dynamic(() => import("./Hero"));
+
+// 수정 후: 첫 화면은 정적 import
+import Hero from "./Hero";
+```
+
+LCP 요소를 동적으로 불러오면 렌더가 청크 다운로드 뒤로 밀립니다. 워터폴이 한 단계 늘어난 셈입니다. 첫 화면에 보이는 것은 정적 import가 맞습니다.
+
+### 3. named export는 바로 쓸 수 없다
+
+`dynamic(() => import("./Foo"))`는 default export를 기대합니다. named export라면 명시적으로 꺼내야 합니다.
+
+```tsx
+const Chart = dynamic(() =>
+  import("./charts").then((mod) => mod.LineChart)
+);
+```
+
+### 4. 이미 정적으로 import된 모듈은 분리되지 않는다
+
+같은 모듈을 다른 파일에서 정적으로 import하고 있다면, 번들러는 그 모듈을 초기 번들에 포함합니다. `dynamic`을 써도 청크가 따로 생기지 않고 효과도 없습니다. 번들 분석기(`@next/bundle-analyzer`)로 실제로 분리됐는지 확인해야 합니다.
+
+### 5. ssr: false 남발로 인한 하이드레이션 점프
+
+서버 HTML에는 빈 영역(또는 skeleton)만 있다가 클라이언트에서 컴포넌트가 나타나면서 레이아웃이 밀립니다. `loading`에 **최종 컴포넌트와 같은 크기의 placeholder**를 두어 CLS를 막아야 합니다.
+
+## 정리
+
+dynamic import의 핵심은 **"번들을 줄이는 것"이 아니라 "비용을 치르는 시점을 사용자 의도에 가깝게 옮기는 것"** 입니다.
+
+첫 화면에 필요 없고 크기가 큰 코드, 특히 `"use client"` 경계 아래의 무거운 라이브러리부터 후보로 잡으세요. 먼저 번들 분석기로 무엇이 초기 번들을 차지하는지 확인하고, 상위 몇 개만 분리하는 것이 가장 효율적입니다.
