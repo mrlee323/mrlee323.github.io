@@ -1,0 +1,128 @@
+---
+title: "동적·평행·인터셉팅 라우트: 폴더 이름이 URL과 UI를 분리하는 방식"
+date: "2026-12-22"
+category: "nextjs"
+excerpt: "App Router의 [slug], @slot, (.)folder는 문법이 아니라 'URL과 화면 트리를 분리'하려는 하나의 설계에서 나왔습니다. 세 라우트가 내부에서 어떻게 해석되는지, 모달 라우팅이 왜 새로고침에도 살아남는지 정리합니다."
+tags: ["Next.js", "App Router", "Parallel Routes", "Intercepting Routes"]
+readingTime: 7
+---
+
+## 이 라우트들이 존재하는 이유
+
+Pages Router에서 "상품 목록 위에 상세 모달을 띄우고, URL은 `/hotels/123`으로 바뀌고, 새로고침하면 상세 페이지가 풀스크린으로 열리는" 동작을 만들려면 꽤 고생해야 했습니다. `router.push`에 `as` 옵션을 넘기거나, 쿼리스트링으로 모달 상태를 들고 다니거나, 모달용 전역 상태를 따로 두었죠.
+
+근본 원인은 하나입니다. **URL 하나가 페이지 하나에 1:1로 대응**했기 때문입니다. 한 URL에서 화면의 여러 영역이 독립적으로 바뀌거나, 같은 URL이 진입 경로에 따라 다르게 보여야 하는 요구는 이 모델에 없었습니다.
+
+App Router는 모델 자체를 바꿨습니다.
+
+> URL은 **세그먼트의 경로**이고, 화면은 **세그먼트별 슬롯의 트리**다. 둘은 같은 모양일 필요가 없다.
+
+동적 라우트, 평행 라우트, 인터셉팅 라우트는 이 분리를 단계별로 확장한 것입니다.
+
+## 내부 동작 방식
+
+### 동적 라우트: 세그먼트 매칭
+
+`[id]`는 정규식이 아니라 **라우트 트리의 와일드카드 노드**입니다. 빌드 시 폴더 구조가 트리로 만들어지고, 요청 URL을 세그먼트 단위로 내려가며 매칭합니다. 정적 세그먼트가 항상 동적 세그먼트보다 우선합니다.
+
+```
+app/hotels/new/page.tsx     → /hotels/new   (정적 우선)
+app/hotels/[id]/page.tsx    → /hotels/123
+app/hotels/[...rest]/page.tsx   → /hotels/a/b/c  (catch-all)
+app/hotels/[[...rest]]/page.tsx → /hotels 도 매칭 (optional catch-all)
+```
+
+Next.js 15부터 `params`는 **Promise**입니다. 동적 값은 요청 시점에야 알 수 있고, 이를 기다리는 동안 상위 레이아웃 렌더링을 막지 않기 위해서입니다.
+
+```tsx
+// app/hotels/[id]/page.tsx
+export default async function Page({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  // ...
+}
+```
+
+`generateStaticParams`를 주면 해당 값들은 빌드 때 미리 만들어지고, 나머지는 요청 시 렌더링됩니다.
+
+### 평행 라우트: 한 URL, 여러 슬롯
+
+`@analytics`처럼 `@`로 시작하는 폴더는 URL 세그먼트가 아니라 **슬롯**입니다. 레이아웃은 `children`뿐 아니라 슬롯 이름의 prop도 받습니다.
+
+```tsx
+// app/dashboard/layout.tsx
+export default function Layout({
+  children, analytics, reviews,
+}: { children: React.ReactNode; analytics: React.ReactNode; reviews: React.ReactNode }) {
+  return <>{children}{analytics}{reviews}</>;
+}
+```
+
+핵심은 **각 슬롯이 독립된 렌더링·로딩·에러 경계**를 가진다는 점입니다. `@reviews`가 느려도 `@analytics`는 먼저 스트리밍되고, 하나가 에러를 내도 나머지는 살아 있습니다. `children`은 사실 `@children`이라는 암묵적 슬롯입니다.
+
+### 인터셉팅 라우트: 같은 URL, 다른 진입 경로
+
+`(.)`, `(..)`, `(...)`는 "이 URL로 **소프트 내비게이션**할 때, 다른 라우트가 대신 렌더링되게 가로채라"는 표시입니다. `(..)`는 파일시스템이 아니라 **라우트 세그먼트** 기준으로 한 단계 위입니다. 이 부분이 가장 많이 헷갈립니다.
+
+내부적으로 라우터는 클라이언트에서 이동할 때 현재 트리 상태를 서버에 보내고, 인터셉트 규칙에 걸리면 원래 페이지 대신 가로챈 페이지를 해당 슬롯에 끼워 넣습니다. 반면 **새로고침이나 URL 직접 입력은 서버가 처음부터 렌더링**하므로 인터셉트가 일어나지 않고 원래 페이지가 열립니다.
+
+## 실제로 언제 쓰는가
+
+세 개념이 합쳐지는 대표 사례가 **모달 라우팅**입니다. OTA 서비스의 숙소 목록에서 카드를 누르면 상세가 모달로 뜨는 경우입니다.
+
+```
+app/
+  @modal/
+    default.tsx                 → null
+    (.)hotels/[id]/page.tsx     → 모달로 렌더링되는 상세
+  hotels/[id]/page.tsx          → 풀페이지 상세
+  layout.tsx                    → {children}{modal}
+```
+
+| 진입 방식 | 결과 |
+|---|---|
+| 목록에서 카드 클릭 (소프트 내비게이션) | `@modal`의 인터셉트 페이지 → 모달 |
+| 새로고침 / 링크 공유 / 검색 유입 | `hotels/[id]/page.tsx` → 풀페이지 |
+| 뒤로가기 | 모달 닫힘 (히스토리가 곧 모달 상태) |
+
+모달 상태를 `useState`가 아니라 **URL이 소유**하기 때문에 공유 가능한 링크, 뒤로가기, SEO가 공짜로 따라옵니다.
+
+**적합한 경우:** 공유 가능한 URL이 필요한 모달, 대시보드처럼 독립 영역이 각자 로딩되는 화면, 권한에 따라 슬롯을 다르게 채우는 레이아웃.
+
+**쓰지 않아도 되는 경우:** URL이 필요 없는 확인 다이얼로그, 단순한 탭 전환. 이럴 때는 평범한 상태가 훨씬 단순합니다.
+
+## 흔한 오해와 함정
+
+**1. 평행 라우트에 `default.tsx`가 없으면 404**
+
+소프트 내비게이션에서는 슬롯이 이전 상태를 유지하지만, **하드 내비게이션(새로고침)에서는 현재 URL에 매칭되는 슬롯 페이지가 없으면 복원할 수 없습니다.** 이때 `default.tsx`가 없으면 404가 납니다.
+
+```tsx
+// 수정 전: 새로고침하면 404
+app/@modal/(.)hotels/[id]/page.tsx
+
+// 수정 후
+app/@modal/default.tsx   // export default function Default() { return null; }
+```
+
+**2. 모달이 닫히지 않는다**
+
+슬롯은 소프트 내비게이션에서 "마지막으로 활성화된 상태"를 유지합니다. 다른 경로로 이동해도 모달 슬롯이 남는 이유입니다. 닫기는 `router.back()`으로 히스토리를 되돌리거나, 모든 경로를 `null`로 받는 catch-all(`@modal/[...catchAll]/page.tsx`)을 두어 해결합니다.
+
+**3. `(..)`를 폴더 기준으로 계산한다**
+
+```
+app/feed/(..)photo/[id]   // feed의 "한 세그먼트 위" = 루트의 photo
+app/@modal/(.)photo/[id]  // @modal은 세그먼트가 아니므로 같은 레벨 기준
+```
+
+`@slot`과 `(group)`은 URL 세그먼트로 세지 않습니다. 폴더 깊이가 아니라 **URL 깊이**로 세야 합니다.
+
+**4. 동적 라우트에서 `params`를 동기로 읽는다**
+
+15 버전 이후 `params.id`를 바로 읽으면 경고가 나고 이후 버전에서 깨집니다. `await params`(클라이언트 컴포넌트는 `use(params)`)를 사용합니다.
+
+## 정리
+
+세 라우트의 핵심은 **"URL과 화면 트리는 다른 모양이어도 된다"** 는 설계입니다. 동적 라우트는 URL 쪽을, 평행 라우트는 화면 쪽을 확장하고, 인터셉팅 라우트는 둘을 진입 경로에 따라 다르게 연결합니다.
+
+공유 가능한 URL을 가진 모달이나 독립 로딩 영역이 필요할 때 쓰고, URL이 필요 없는 UI는 그냥 상태로 두세요. 다음에 모달을 만들 때 "이 상태가 뒤로가기와 링크 공유에 의미가 있는가?"부터 물어보면 선택이 쉬워집니다.
