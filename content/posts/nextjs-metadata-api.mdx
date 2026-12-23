@@ -1,0 +1,136 @@
+---
+title: "Next.js Metadata API: head 태그를 코드가 아닌 데이터로 다루는 이유"
+date: "2026-12-23"
+category: "nextjs"
+excerpt: "Metadata API는 <head>를 JSX가 아니라 '병합 가능한 데이터'로 바꿔 중복·누락·순서 문제를 구조적으로 없앱니다. 병합 규칙과 스트리밍 시점의 동작까지 내부를 따라가 봅니다."
+tags: ["Next.js", "Metadata API", "SEO", "App Router"]
+readingTime: 7
+---
+
+## Metadata API가 존재하는 이유
+
+Pages Router 시절 SEO 태그는 `next/head`로 컴포넌트 안에서 직접 그렸습니다. 문제는 `<head>`가 **전역 공유 자원**이라는 점입니다. 레이아웃에서 `<title>`을 넣고, 페이지에서 또 넣고, 그 안의 컴포넌트가 `og:image`를 넣으면 누가 이기는지는 렌더 순서에 달렸습니다.
+
+OTA 서비스에서 이 문제는 구체적으로 이렇게 터집니다.
+
+1. **중복** — 숙소 상세 페이지에서 `og:title`이 두 번 출력되어 크롤러마다 다른 값을 읽는다
+2. **누락** — 상세 데이터를 불러오는 컴포넌트 깊숙한 곳에서만 `og:image`를 넣어, 로딩 중 HTML에는 빠진다
+3. **dedupe 키 의존** — `next/head`는 `key` prop으로 중복을 걸러냈는데, 이건 개발자의 규율에 기대는 방식이다
+
+> 핵심 질문은 "head를 어디서 그리는가"가 아니라 "head의 최종값을 누가 결정하는가"입니다.
+
+Metadata API의 답은 명확합니다. **컴포넌트는 head를 그리지 않고, 값을 선언한다. 최종 조립은 프레임워크가 한다.**
+
+## 내부 동작 방식
+
+### 선언은 `layout`/`page`의 export로만 한다
+
+```tsx
+// app/hotels/[id]/page.tsx
+import type { Metadata } from "next";
+
+export async function generateMetadata({ params }): Promise<Metadata> {
+  const hotel = await getHotel((await params).id);
+  return {
+    title: hotel.name,
+    openGraph: { images: [hotel.thumbnail] },
+  };
+}
+```
+
+메타데이터는 오직 **라우트 세그먼트(layout, page)** 에서만 선언할 수 있습니다. 임의의 깊은 컴포넌트에서 선언할 수 없게 막은 것이 설계의 핵심입니다. 선언 위치가 세그먼트 트리로 제한되니, 프레임워크가 "어떤 값들이 존재하는지"를 렌더 전에 정적으로 수집할 수 있습니다.
+
+### 세그먼트 트리를 따라 병합된다
+
+요청이 들어오면 Next.js는 매칭된 세그먼트를 루트부터 리프까지 순회하며 메타데이터를 모읍니다.
+
+```
+app/layout.tsx          → { title: "Triply", openGraph: {siteName, images:[a]} }
+  app/hotels/layout.tsx → { description: "숙소 검색" }
+    app/hotels/[id]/page.tsx → { title: "신라호텔", openGraph: {images:[b]} }
+
+최종: title="신라호텔", description="숙소 검색",
+      openGraph = { images:[b] }   ← siteName이 사라짐
+```
+
+병합 규칙은 **얕은(shallow) 병합**입니다. 최상위 키(`title`, `openGraph`)를 단위로 자식이 부모를 덮어씁니다. 위 예에서 `openGraph.siteName`이 사라지는 것이 바로 이 규칙 때문입니다. (함정 섹션에서 다시 다룹니다.)
+
+### generateMetadata는 데이터 패칭과 병렬/중복제거된다
+
+`generateMetadata`와 `page`가 같은 `fetch`를 호출하면 요청 메모이제이션으로 한 번만 나갑니다. `cache()`로 감싼 DB 조회도 마찬가지입니다. 그래서 "메타데이터 때문에 API를 두 번 호출한다"는 걱정은 대부분 불필요합니다.
+
+### 스트리밍과의 관계
+
+`generateMetadata`가 비동기이면 Next.js는 이 결과가 준비되기 전에 head를 확정할 수 없습니다. 동적 메타데이터는 렌더가 시작된 뒤에 resolve되어도 **봇이 아닌 일반 브라우저에는 스트리밍으로 뒤늦게 주입**될 수 있고, 크롤러(User-Agent 기반 판별)에게는 메타데이터가 준비될 때까지 기다린 뒤 head를 포함한 HTML을 내려줍니다. 즉 같은 URL이라도 **누구에게 응답하느냐에 따라 전송 전략이 달라집니다.** SEO를 해치지 않으면서 TTFB를 지키려는 절충입니다.
+
+## 실제로 언제 쓰는가
+
+| | 정적 `metadata` 객체 | `generateMetadata` 함수 |
+|---|---|---|
+| 값의 출처 | 빌드 타임에 고정 | params, searchParams, 외부 데이터 |
+| 적합한 케이스 | 소개/약관/홈 | 숙소·상품 상세, 검색 결과 |
+| 비용 | 없음 | 요청 시 데이터 의존 |
+
+부모 값을 참조해 확장해야 한다면 `parent` 인자를 씁니다.
+
+```tsx
+// app/hotels/[id]/page.tsx
+export async function generateMetadata({ params }, parent: ResolvingMetadata) {
+  const prev = (await parent).openGraph?.images ?? [];
+  return { openGraph: { images: [hotel.thumbnail, ...prev] } };
+}
+```
+
+덮어쓰기가 기본이고, 확장은 **명시적으로** 해야 한다는 점이 포인트입니다.
+
+공통 패턴은 `title.template`입니다.
+
+```tsx
+// app/layout.tsx
+export const metadata = {
+  title: { template: "%s | Triply", default: "Triply" },
+};
+```
+
+자식은 `title: "신라호텔"`만 선언하면 `신라호텔 | Triply`가 됩니다. 단, template은 **자기 하위 세그먼트에만** 적용되고 같은 세그먼트의 title에는 적용되지 않습니다.
+
+## 흔한 오해와 함정
+
+### 1. openGraph를 부분 선언하면 부모 값이 사라진다
+
+```tsx
+// 수정 전: siteName, locale이 사라진다
+export const metadata = {
+  openGraph: { title: "신라호텔" },
+};
+
+// 수정 후: 필요한 값을 명시적으로 이어받는다
+export async function generateMetadata(_, parent) {
+  const og = (await parent).openGraph;
+  return { openGraph: { ...og, title: "신라호텔" } };
+}
+```
+
+얕은 병합이라는 규칙을 모르면 "분명 루트에 넣어둔 siteName이 왜 상세 페이지에만 없지?"를 디버깅하게 됩니다.
+
+### 2. 컴포넌트 안에서 쓰려고 한다
+
+`metadata`/`generateMetadata`는 `page.tsx`, `layout.tsx`에서만 동작합니다. 그리고 **Client Component 파일에서는 export할 수 없습니다.** `'use client'` 페이지에 메타데이터가 필요하면 서버 컴포넌트 래퍼 page를 두고 클라이언트 부분을 자식으로 분리해야 합니다.
+
+### 3. 클라이언트 전환 시 title을 직접 바꾸려 한다
+
+`useEffect`에서 `document.title`을 바꾸는 코드는 Metadata API와 싸우게 됩니다. 라우트 전환 시 Next.js가 새 세그먼트의 메타데이터로 head를 다시 조정하기 때문에, 수동 변경은 덮어씌워집니다. 동적 값은 `generateMetadata`로 올리세요.
+
+### 4. 메타데이터 때문에 정적 페이지가 동적이 된다
+
+`generateMetadata`에서 `cookies()`나 `searchParams`를 쓰면 라우트 전체가 동적 렌더링으로 바뀝니다. "SEO 태그 하나" 때문에 캐시 가능한 페이지를 잃을 수 있으니, 정말 요청 시점 정보가 필요한지부터 확인해야 합니다.
+
+### 5. 상대 경로 OG 이미지
+
+`metadataBase`를 설정하지 않으면 `images: ["/og.png"]` 같은 상대 경로를 절대 URL로 만들 수 없어 빌드 경고(또는 로컬 호스트 URL 노출)가 납니다. 루트 layout에 `metadataBase: new URL("https://example.com")`을 한 번 선언해 두면 해결됩니다.
+
+## 정리
+
+Metadata API의 핵심은 **"head를 그리지 말고, 세그먼트 단위로 선언하면 프레임워크가 병합한다"** 입니다.
+
+공통 값은 루트 layout에, 상세 값은 page의 `generateMetadata`에 두고, 병합이 얕다는 것만 기억하면 대부분의 문제가 사라집니다. 지금 프로젝트에서 `og:*` 값이 페이지마다 다르게 나온다면, 가장 먼저 `openGraph`를 부분 선언한 세그먼트가 없는지 확인해 보세요.
