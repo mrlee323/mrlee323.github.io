@@ -1,0 +1,131 @@
+---
+title: "Next.js 스트리밍 SSR: HTML을 쪼개서 보내는 원리"
+date: "2026-12-24"
+category: "nextjs"
+excerpt: "전통적인 SSR은 가장 느린 데이터 하나가 페이지 전체를 막는다. 스트리밍 SSR이 Suspense 경계로 HTML을 쪼개 보내는 방식과 그 내부 동작을 정리한다."
+tags: ["Next.js", "Streaming", "Suspense", "SSR"]
+readingTime: 7
+---
+
+## 스트리밍 SSR이 존재하는 이유
+
+전통적인 SSR은 직렬 폭포수 구조다.
+
+```
+[모든 데이터 fetch] → [전체 HTML 렌더] → [전체 HTML 전송] → [전체 JS 로드] → [hydrate]
+```
+
+각 단계는 이전 단계가 **전부** 끝나야 시작한다. 여행 상세 페이지를 예로 들면, 숙소 기본 정보는 20ms에 오지만 실시간 재고·가격 API가 1.5초 걸린다. 그러면 사용자는 1.5초 동안 흰 화면을 본다. 가장 느린 데이터 하나가 TTFB 전체를 결정한다.
+
+hydration도 같은 문제를 갖는다. 전체 JS가 도착해야 시작하고, 시작하면 트리 전체를 한 번에 끝내야 한다. 일부만 먼저 인터랙티브하게 만들 수 없다.
+
+> 문제의 본질은 "페이지"가 SSR의 최소 단위라는 점이다.
+
+스트리밍 SSR은 이 단위를 **컴포넌트 트리의 일부(Suspense 경계)** 로 쪼갠다.
+
+## 내부 동작 방식
+
+### 1. HTTP Chunked Transfer
+
+스트리밍의 기반은 새로운 기술이 아니라 HTTP/1.1의 `Transfer-Encoding: chunked`(HTTP/2에서는 DATA 프레임)다. 서버는 `Content-Length` 없이 응답을 열어두고, HTML을 조각 단위로 흘려보낸다. 브라우저의 HTML 파서는 원래 증분 파싱이 가능하므로 도착하는 대로 렌더링한다.
+
+### 2. Suspense가 만드는 경계
+
+서버에서 렌더링 중 컴포넌트가 아직 resolve되지 않은 Promise를 만나면(`await`하는 서버 컴포넌트나 `use`), React는 가장 가까운 `<Suspense>`까지 올라가 **fallback을 대신 렌더링**하고 나머지 트리를 계속 진행한다.
+
+```tsx
+// app/hotels/[id]/page.tsx
+export default function Page({ params }) {
+  return (
+    <>
+      <HotelHeader id={params.id} />        {/* 빠름: 바로 렌더 */}
+      <Suspense fallback={<PriceSkeleton />}>
+        <LivePrice id={params.id} />        {/* 느림: 나중에 도착 */}
+      </Suspense>
+    </>
+  );
+}
+```
+
+첫 chunk에는 대략 이런 HTML이 나간다.
+
+```html
+<h1>그랜드 호텔</h1>
+<!--$?--><template id="B:0"></template>
+<div class="skeleton">...</div><!--/$-->
+```
+
+`<!--$?-->`는 "아직 pending인 경계"를 뜻하는 마커다. 데이터가 준비되면 같은 연결로 두 번째 chunk가 도착한다.
+
+```html
+<div hidden id="S:0"><span class="price">189,000원</span></div>
+<script>$RC("B:0","S:0")</script>
+```
+
+`$RC`(complete boundary)는 React가 첫 chunk에 심어둔 작은 인라인 스크립트다. 숨겨진 `div`의 내용을 `template` 자리로 옮기고 fallback을 제거한다. **React 번들이 로드되기 전에도, 순수 DOM 조작만으로 교체된다.** 즉 이 단계는 hydration과 무관하다.
+
+### 3. Selective Hydration
+
+클라이언트 쪽에서도 `hydrateRoot`가 Suspense 경계 단위로 hydration을 쪼갠다. 경계별로 코드와 HTML이 도착한 순서대로 hydrate하고, 사용자가 아직 hydrate되지 않은 영역을 클릭하면 **그 경계의 우선순위를 올려** 먼저 처리한다(이벤트는 캡처해 두었다가 hydrate 후 재생). 전체를 기다리지 않는 hydration이 스트리밍과 짝을 이루는 이유다.
+
+### 4. Next.js가 얹는 것
+
+App Router에서 `loading.tsx`는 단순한 문법 설탕이다. 해당 라우트 세그먼트의 `page`를 자동으로 `<Suspense fallback={<Loading />}>`로 감싼다. 레이아웃은 경계 바깥이므로 즉시 전송되고, 내부 페이지만 스트리밍된다.
+
+## 실제로 언제 쓰는가
+
+**효과가 큰 경우:**
+- 느린 외부 API(재고, 추천, 리뷰 집계)가 일부 영역에만 걸려 있을 때
+- 상단 핵심 콘텐츠(LCP 요소)와 하단 부가 콘텐츠의 데이터 속도 차이가 클 때
+- 개인화 영역과 캐시 가능한 영역이 섞여 있을 때
+
+**의미가 적은 경우:**
+- 모든 데이터가 빠르다. 경계를 쪼개도 이득 없이 chunk만 늘어난다
+- 전체가 한 덩어리로 의미 있는 화면이다(폼 전체 등)
+
+경계를 나누는 기준은 "컴포넌트 크기"가 아니라 **"데이터 속도 + 사용자에게 의미 있는 독립 단위인가"** 다.
+
+## 흔한 오해와 함정
+
+### 1. 스트리밍하면 총 시간이 빨라진다?
+
+아니다. 가장 느린 데이터가 도착하는 시점은 그대로다. 줄어드는 것은 **체감 시간**(TTFB, FCP)이다. 전체 완료 시간이 아니라 "처음 의미 있는 것이 보이는 시간"을 최적화하는 기술이다.
+
+### 2. 안쪽 await가 경계를 만든다?
+
+경계는 `<Suspense>`(혹은 `loading.tsx`)만 만든다. `await`는 가장 가까운 경계가 없으면 **위로 전파되어 페이지 전체를 막는다.**
+
+```tsx
+// 수정 전: 경계 없음 → 느린 fetch가 전체 응답을 지연
+export default async function Page() {
+  const price = await getLivePrice(); // 1.5s
+  return <Price value={price} />;
+}
+
+// 수정 후: 느린 부분만 분리
+export default function Page() {
+  return (
+    <Suspense fallback={<PriceSkeleton />}>
+      <PriceSection />
+    </Suspense>
+  );
+}
+```
+
+### 3. 상태 코드와 헤더는 되돌릴 수 없다
+
+첫 chunk를 보내는 순간 **HTTP 상태 코드와 헤더는 확정**된다. 스트리밍 도중 `notFound()`나 에러가 발생해도 이미 200을 보낸 뒤라서 상태 코드를 404/500으로 바꿀 수 없다. Next.js는 이 경우 클라이언트에서 not-found UI로 전환하고 `noindex` 메타를 넣는 식으로 우회한다. SEO가 중요한 404 판정은 Suspense **바깥**에서 먼저 끝내야 한다.
+
+### 4. 프록시·인프라가 버퍼링한다
+
+Nginx, 일부 CDN, 압축 미들웨어는 응답을 모아서 보내기도 한다. 로컬에서는 스트리밍되는데 배포하면 한 번에 오는 증상의 대부분이 이것이다. `X-Accel-Buffering: no` 설정이나 인프라의 스트리밍 지원 여부를 확인해야 한다.
+
+### 5. 레이아웃 시프트
+
+fallback과 실제 콘텐츠의 크기가 다르면 교체 순간 CLS가 생긴다. 스켈레톤은 최종 높이를 가능한 한 맞춰야 한다. 스트리밍은 CLS 최적화 없이는 반쪽짜리다.
+
+## 정리
+
+스트리밍 SSR의 핵심은 **"페이지가 아니라 Suspense 경계 단위로 서버 렌더링과 hydration을 쪼갠다"** 는 것이다.
+
+데이터 속도가 제각각인 화면에서, 느린 영역을 독립 경계로 분리해야 할 때 쓴다. 지금 담당하는 페이지에서 가장 느린 fetch가 어디인지 찾고, 그것이 첫 화면을 막고 있지 않은지부터 확인해 보자.
