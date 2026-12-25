@@ -1,0 +1,132 @@
+---
+title: "Next.js 4가지 캐시 레이어: 왜 '캐시가 안 지워진다'는 착각이 생기는가"
+date: "2026-12-25"
+category: "nextjs"
+excerpt: "Next.js 캐시는 하나가 아니라 서로 다른 목적과 수명을 가진 네 겹이다. 각 레이어가 왜 따로 존재하는지, 요청이 지나가는 순서, 그리고 revalidate를 불렀는데도 화면이 안 바뀌는 이유를 정리했다."
+tags: ["Next.js", "Caching", "Data Cache", "Router Cache", "revalidate"]
+readingTime: 7
+---
+
+## 캐시 레이어가 네 개나 존재하는 이유
+
+배포 후 "어드민에서 가격을 고쳤는데 사용자 화면에는 그대로예요"라는 문의를 받은 적이 있다. `revalidatePath`도 호출했는데 안 바뀐다. 이때 "캐시가 어디에 있지?"라는 질문에 답이 하나가 아니라는 게 문제의 시작이다.
+
+Next.js가 캐시를 여러 겹으로 쪼갠 이유는 **서로 다른 비용을 줄이려고** 했기 때문이다.
+
+| 레이어 | 줄이는 비용 | 저장 위치 | 범위 |
+|---|---|---|---|
+| Request Memoization | 같은 렌더 중 중복 fetch | 서버 메모리 | 요청 1건 |
+| Data Cache | 원본 API/DB 호출 | 서버(영속) | 배포 간 유지 |
+| Full Route Cache | 렌더링 연산 | 서버(영속) | 배포 간 유지 |
+| Router Cache | 네트워크 왕복 | 브라우저 메모리 | 세션 |
+
+네 개는 "같은 데이터를 여러 번 캐싱"하는 게 아니다. **데이터, 렌더 결과, 네트워크 왕복**이라는 서로 다른 대상을 캐싱한다. 그래서 하나를 무효화해도 나머지는 남을 수 있다.
+
+> 캐시를 지웠는데 안 지워진 게 아니라, 지운 레이어가 내가 생각한 레이어가 아니었던 것이다.
+
+## 내부 동작 방식
+
+요청이 지나가는 경로를 그려보면 이렇다.
+
+```
+브라우저
+ └─ [Router Cache]  ← 이미 받은 RSC payload가 있으면 서버 요청 자체를 생략
+      ↓ miss
+서버
+ └─ [Full Route Cache]  ← 정적 라우트면 빌드 시 만든 HTML + RSC payload 반환
+      ↓ miss (동적 라우트이거나 무효화됨)
+   렌더링 시작
+     └─ [Request Memoization]  ← 같은 URL+옵션의 fetch는 한 번만 실행
+          └─ [Data Cache]  ← fetch 결과 영속 저장
+               ↓ miss
+             원본 API / DB
+```
+
+### Request Memoization
+
+React가 제공하는 기능이다. 렌더 트리 안에서 `layout`, `page`, 여러 컴포넌트가 같은 `fetch(url)`을 호출해도 실제 요청은 한 번이다. 그래서 props drilling 없이 각 서버 컴포넌트가 필요한 데이터를 직접 가져오는 설계가 가능해진다.
+
+수명은 **렌더 패스 하나**다. 요청이 끝나면 사라진다. `fetch`가 아닌 DB 클라이언트 호출에는 적용되지 않아서, 이 경우엔 `React.cache`로 직접 감싸야 한다.
+
+### Data Cache
+
+`fetch` 결과를 서버에 영속 저장한다. 렌더 패스를 넘어, 배포를 넘어 유지된다. 시간 기반(`next: { revalidate: 60 }`)이나 태그 기반(`next: { tags: ['product'] }`)으로 무효화한다.
+
+여기서 stale-while-revalidate 방식이 쓰인다. 만료 후 첫 요청은 **오래된 값을 즉시 반환**하고, 백그라운드에서 갱신한다. 그래서 `revalidate: 60`이어도 61초째에 바로 새 값이 보이지 않는다.
+
+### Full Route Cache
+
+Data Cache가 "데이터"라면 이건 "렌더 결과물"이다. 동적 함수(`cookies()`, `headers()`, `searchParams`)를 쓰지 않는 라우트는 빌드 시점에 HTML과 RSC payload로 만들어 저장한다. 요청이 오면 렌더링 자체를 건너뛴다.
+
+중요한 건 **Data Cache가 무효화되면 Full Route Cache도 같이 무효화된다**는 점이다. 결과물이 그 데이터에서 만들어졌기 때문이다. 반대로 Full Route Cache만 지우는 건 재배포뿐이다.
+
+### Router Cache
+
+유일하게 **브라우저에 있는** 캐시다. `<Link>`로 이동하거나 prefetch된 라우트의 RSC payload를 클라이언트 메모리에 보관해서, 뒤로 가기/재방문 시 서버를 다시 부르지 않는다. 서버가 아무리 최신이어도 이 캐시가 살아있으면 옛 화면이 보인다.
+
+## 실제로 언제 쓰는가
+
+레이어별로 "내가 통제할 수 있는가"가 다르다. 이 기준으로 고르면 편하다.
+
+```typescript
+// src/app/products/[id]/page.tsx
+
+// 거의 안 바뀌는 상품 메타: 시간 기반
+const product = await fetch(`${API}/products/${id}`, {
+  next: { revalidate: 3600, tags: [`product-${id}`] },
+});
+
+// 실시간 재고/가격: 캐시 안 함
+const stock = await fetch(`${API}/stock/${id}`, { cache: "no-store" });
+```
+
+```typescript
+// src/app/admin/actions.ts
+"use server";
+import { revalidateTag } from "next/cache";
+
+export async function updatePrice(id: string, price: number) {
+  await db.product.update({ where: { id }, data: { price } });
+  revalidateTag(`product-${id}`); // 시간이 아니라 "사건" 기준으로 무효화
+}
+```
+
+OTA 서비스처럼 숙소 정보는 느리게 바뀌고 요금/재고는 초 단위로 바뀌는 데이터가 한 페이지에 섞이는 경우, **한 페이지 안에서 fetch별로 캐시 정책을 다르게** 가져가는 것이 핵심이다. 페이지 전체를 `force-dynamic`으로 돌리면 편하지만 변하지 않는 부분의 이점을 통째로 버린다.
+
+**태그 기반 무효화가 맞는 경우:** 어드민 수정처럼 "언제 바뀌는지 알 수 있는" 데이터.
+**시간 기반이 맞는 경우:** 외부 시스템 데이터처럼 "언제 바뀌는지 모르는" 데이터.
+
+## 흔한 오해와 함정
+
+### 1. revalidate를 불렀는데 내 화면은 그대로다
+
+서버 캐시(Data/Full Route)는 지웠지만 **Router Cache는 브라우저에 남아있다**. Server Action 안에서 호출한 `revalidatePath`/`revalidateTag`는 현재 클라이언트의 Router Cache도 함께 비워주지만, 다른 사용자의 브라우저는 건드리지 못한다. 다른 탭이나 다른 사용자는 Router Cache 만료(동적 30초, 정적 5분 안팎)까지 옛 화면을 볼 수 있다.
+
+### 2. fetch 옵션만 보고 동적일 거라 믿는다
+
+```typescript
+// 수정 전: 동적이라고 착각
+const data = await db.query("SELECT ...");   // fetch가 아니라 Data Cache 대상 아님
+export default async function Page() { ... } // 하지만 동적 함수도 안 써서 Full Route Cache에 빌드 시 고정됨
+```
+
+DB 직접 조회는 Data Cache를 타지 않지만, 라우트 자체가 정적으로 판정되면 **Full Route Cache가 결과를 빌드 때 박제**한다. 빌드 로그의 `○`(static)/`ƒ`(dynamic) 표시를 확인하고, 의도적으로 동적이어야 하면 `export const dynamic = "force-dynamic"`을 명시한다.
+
+```typescript
+// 수정 후
+export const dynamic = "force-dynamic";
+```
+
+### 3. 버전마다 기본값이 다르다
+
+Next.js 14까지는 `fetch`가 기본 캐시, 15부터는 기본 `no-store`로 바뀌었다. 업그레이드 후 "갑자기 느려졌다"거나 "갑자기 갱신된다"면 이 기본값 변화를 먼저 의심하자. 버전에 기대지 말고 **중요한 fetch는 옵션을 명시**하는 편이 안전하다.
+
+### 4. Request Memoization을 Data Cache로 착각한다
+
+Memoization은 요청이 끝나면 사라진다. "한 번 불렀으니 다음 요청에선 안 부르겠지"는 Data Cache의 이야기다. 둘을 혼동하면 성능 계산이 틀어진다.
+
+## 정리
+
+Next.js 캐시의 핵심은 **"데이터, 렌더 결과, 네트워크 왕복을 각각 따로 캐싱하는 네 겹"** 이라는 점이다.
+
+캐시가 의도대로 동작하지 않을 때는 "어느 레이어가 이 값을 들고 있는가"를 요청 경로를 따라 위에서 아래로 짚어보면 된다. 갱신 기준이 시간인지 사건인지에 따라 `revalidate`와 `tag`를 구분해서 쓰고, 중요한 fetch의 캐시 옵션은 기본값에 맡기지 말고 직접 적어두자.
