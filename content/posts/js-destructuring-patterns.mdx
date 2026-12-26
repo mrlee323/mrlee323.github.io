@@ -1,0 +1,188 @@
+---
+title: "JS: 구조분해할당 — 문법 설탕 아래에서 일어나는 이터레이터 프로토콜"
+date: "2026-12-26"
+category: "typescript"
+excerpt: "구조분해할당은 '값을 예쁘게 꺼내는 문법'이 아니라, 객체는 프로퍼티 접근(GetV)으로, 배열은 이터레이터 프로토콜로 풀리는 서로 다른 두 메커니즘입니다. 기본값이 평가되는 시점과 이터레이터가 닫히는 규칙까지 내부 동작을 파헤칩니다."
+tags: ["JavaScript", "Destructuring", "Iterator", "ECMAScript"]
+readingTime: 7
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES5 시절에는 객체에서 여러 값을 꺼내려면 이렇게 썼습니다.
+
+```js
+var host = config.server.host;
+var port = config.server.port;
+var first = list[0];
+var second = list[1];
+```
+
+문제는 길이만이 아닙니다. **"어떤 모양의 데이터를 기대하는가"가 코드 어디에도 선언되지 않는다**는 점이 더 컸습니다. 함수 파라미터가 `options` 하나일 때, 이 함수가 실제로 어떤 키를 읽는지는 본문을 끝까지 읽어야 알 수 있었죠.
+
+구조분해는 이 기대 모양을 **패턴(pattern)** 으로 왼쪽에 선언합니다. 리터럴이 "값을 조립하는 모양"이라면 패턴은 같은 모양으로 "값을 분해하는 모양"입니다.
+
+> 구조분해는 대입의 편의 문법이 아니라, 데이터의 기대 모양을 선언하는 문법입니다.
+
+## 내부 동작 방식
+
+핵심은 **객체 패턴과 배열 패턴이 완전히 다른 경로로 동작한다**는 것입니다. 겉보기엔 비슷한 중괄호/대괄호 차이지만, 엔진이 하는 일이 다릅니다.
+
+### 객체 패턴: 프로퍼티 접근의 나열
+
+```js
+const { a, b: renamed, c = 10 } = source;
+```
+
+스펙 기준으로 이는 대략 아래와 같습니다.
+
+```js
+// RequireObjectCoercible(source) — null/undefined면 TypeError
+const a = source.a;
+const renamed = source.b;
+let c = source.c;
+if (c === undefined) c = 10;
+```
+
+- 우변이 `null`/`undefined`면 **즉시 TypeError**. 그 외 원시값은 객체로 박싱됩니다. `const { length } = "abc"`가 동작하는 이유입니다.
+- 각 키는 **일반적인 `[[Get]]`** 입니다. getter가 있으면 실행되고, 프로토타입 체인도 탑니다.
+- 패턴에 쓴 키 순서대로 접근합니다. getter에 부수효과가 있으면 순서가 관찰됩니다.
+
+### 배열 패턴: 이터레이터 프로토콜
+
+```js
+const [x, y] = source;
+```
+
+여기서 `source`는 **배열일 필요가 없습니다.** `Symbol.iterator`를 가진 무엇이든 됩니다. 엔진이 하는 일은 인덱스 접근이 아니라 이것입니다.
+
+```js
+const it = source[Symbol.iterator]();
+const x = it.next().value;
+const y = it.next().value;
+// 패턴 요소를 다 채웠는데 done이 아니라면
+it.return?.(); // 이터레이터를 닫는다
+```
+
+이 차이가 눈에 보이는 순간들이 있습니다.
+
+```js
+function* gen() {
+  try {
+    yield 1;
+    yield 2;
+    yield 3;
+  } finally {
+    console.log("cleanup");
+  }
+}
+
+const [first] = gen();
+// "cleanup" 출력 — 구조분해가 끝나며 return()을 호출했기 때문
+```
+
+- 패턴이 소비한 개수만큼만 `next()`가 호출됩니다. 무한 제너레이터도 `const [a, b] = naturals()`로 안전하게 꺼낼 수 있습니다.
+- 이터레이터가 아직 끝나지 않았다면 **`return()`이 호출되어 정리 로직이 실행**됩니다.
+- `const [a] = {}`는 `undefined is not iterable` 에러입니다. 유사 배열(`{0: 1, length: 1}`)도 이터러블이 아니므로 실패합니다.
+
+### 기본값은 "그때그때" 평가된다
+
+```js
+let n = 0;
+const next = () => ++n;
+
+const { a = next(), b = next() } = { a: 100 };
+// a = 100, b = 1 — a의 기본값 표현식은 실행되지 않았다
+```
+
+기본값은 **값이 `undefined`일 때만, 해당 요소를 처리하는 시점에** 평가됩니다. 그래서 기본값 안에서 앞서 분해된 변수를 참조할 수 있습니다.
+
+```js
+const { w = 10, h = w * 2 } = size; // h의 기본값이 w를 본다
+```
+
+반대로 순서를 뒤집으면 TDZ(Temporal Dead Zone) 에러가 납니다. 기본값이 `null`에는 적용되지 않는다는 점도 같은 규칙에서 나옵니다. 조건은 `=== undefined` 하나뿐입니다.
+
+## 실제로 언제 쓰는가
+
+**함수 파라미터에서 옵션 객체를 받을 때**가 가장 효과가 큽니다.
+
+```ts
+// src/lib/fetchHotels.ts
+type Options = { city: string; page?: number; sort?: "price" | "rating" };
+
+function fetchHotels({ city, page = 1, sort = "rating" }: Options) {
+  // 이 함수가 읽는 키가 시그니처에 전부 드러난다
+}
+```
+
+여행/OTA 서비스처럼 검색 필터가 많은 화면에서는 필터 객체가 계속 늘어납니다. 시그니처에 기대 모양이 있으면 어떤 필터가 이 함수에 영향을 주는지 호출부만 봐도 알 수 있습니다.
+
+그 밖의 유용한 패턴은 다음과 같습니다.
+
+```js
+// 변수 교환 — 임시 변수 없이
+[a, b] = [b, a];
+
+// 일부 제외한 나머지 추출 (불변 업데이트에서 흔함)
+const { password, ...safeUser } = user;
+
+// Map 순회
+for (const [key, value] of map) {}
+
+// 훅의 반환값 — 배열이라 이름을 호출부가 정한다
+const [count, setCount] = useState(0);
+```
+
+`useState`가 객체가 아니라 배열을 반환하는 이유가 여기서 나옵니다. 배열 패턴은 위치로 매칭하니 호출부가 이름을 자유롭게 붙일 수 있고, 객체 패턴이었다면 `{ value: count, set: setCount }`처럼 매번 이름을 바꿔 써야 합니다.
+
+## 흔한 오해와 함정
+
+### 1. 깊은 복사가 아니다
+
+```js
+const { profile } = user;
+profile.name = "changed";
+user.profile.name; // "changed" — 같은 참조
+```
+
+구조분해는 값을 **복사해 꺼내는** 게 아니라 **참조를 변수에 바인딩**합니다. 객체라면 같은 객체를 가리킵니다. rest(`...rest`) 역시 새 객체를 만들지만 **얕은** 복사입니다.
+
+### 2. 중첩 패턴과 undefined
+
+```js
+// 수정 전 — user.address가 없으면 TypeError
+const { address: { city } } = user;
+
+// 수정 후 — 중간 단계에 기본값
+const { address: { city } = {} } = user;
+```
+
+중첩 패턴에서 중간 값이 `undefined`/`null`이면 그 아래로 내려가며 터집니다. 기본값 `= {}`는 `undefined`에만 통하므로, `null`이 올 수 있는 API라면 소용이 없습니다. 이때는 옵셔널 체이닝이 맞는 도구입니다.
+
+### 3. 문장 시작의 중괄호
+
+```js
+let a;
+{ a } = obj;     // SyntaxError — 블록문으로 파싱됨
+({ a } = obj);   // OK — 괄호로 표현식 문맥을 만든다
+```
+
+### 4. 패턴이 길어지면 읽기 비용이 역전된다
+
+```js
+// 선언이 "기대 모양"이 아니라 암호가 된다
+const { data: { items: [{ id, meta: { tags: [firstTag] = [] } = {} } = {}] = [] } = {} } = res;
+```
+
+패턴은 모양을 드러낼 때 가치가 있습니다. 두 단계를 넘어가고 기본값이 얽히기 시작하면 단계를 나누는 쪽이 낫습니다.
+
+### 5. 배열 패턴은 이터러블 비용을 낸다
+
+대용량 배열에서 `const [a, b] = arr`는 이터레이터 객체를 만듭니다. 최신 엔진은 배열의 기본 이터레이터를 최적화해 대부분 무시할 수준이지만, 핫 루프에서 수백만 번 반복한다면 인덱스 접근(`arr[0]`)과 비교해 프로파일링해볼 가치는 있습니다. 대부분의 코드에서는 가독성이 이깁니다.
+
+## 정리
+
+구조분해의 핵심은 **"객체는 프로퍼티 접근, 배열은 이터레이터 프로토콜"** 이라는 서로 다른 두 경로입니다. 기본값은 `undefined`일 때만 해당 요소 시점에 평가되고, 얕은 바인딩일 뿐 복사가 아닙니다.
+
+옵션 객체 파라미터나 훅 반환값처럼 **기대하는 모양을 시그니처에 드러내고 싶을 때** 쓰고, 중첩과 기본값이 세 단계를 넘어가면 나눠 쓰는 것을 기준으로 삼으면 됩니다.
