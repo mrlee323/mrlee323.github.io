@@ -1,0 +1,159 @@
+---
+title: "JS: 구조분해할당 패턴 — 문법 설탕 아래에서 실제로 일어나는 일"
+date: "2026-12-27"
+category: "typescript"
+excerpt: "구조분해할당은 '값을 꺼내 쓰는 짧은 문법'이 아니라 이터레이터 프로토콜과 프로퍼티 접근([[Get]])으로 풀리는 패턴 매칭입니다. 기본값 평가 시점, 이터러블 소비, null 에러의 정체까지 내부 동작으로 이해합니다."
+tags: ["JavaScript", "Destructuring", "Iterator", "ES2015"]
+readingTime: 7
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES2015 이전에는 객체에서 값을 꺼내려면 한 줄씩 접근해야 했습니다.
+
+```js
+var host = options.host;
+var port = options.port;
+var first = list[0];
+```
+
+문제는 길이만이 아닙니다. 함수 인자로 옵션 객체를 받을 때 **"어떤 키를 쓰는지"가 함수 본문 곳곳에 흩어져** 시그니처만 봐서는 계약을 알 수 없었습니다. 구조분해는 "이 데이터가 이런 모양이어야 한다"는 기대를 **선언 위치에서** 드러내는 장치입니다.
+
+> 구조분해는 대입의 축약이 아니라, 우변의 모양을 좌변의 패턴에 맞춰 보는 패턴 매칭입니다.
+
+## 내부 동작 방식
+
+### 객체 패턴: 프로퍼티 [[Get]]의 나열
+
+```js
+const { host, port = 80 } = options;
+```
+
+엔진은 대략 아래처럼 처리합니다.
+
+```js
+// 개념적 변환
+const _v = options;
+if (_v == null) throw new TypeError();
+const host = _v.host;
+let port = _v.port;
+if (port === undefined) port = 80;
+```
+
+핵심은 세 가지입니다.
+
+1. 우변이 `null`/`undefined`면 즉시 `TypeError`. (`Cannot destructure property 'host' of undefined`)
+2. 각 키는 일반 프로퍼티 접근이라 **프로토타입 체인과 getter를 그대로 탄다.**
+3. 기본값은 값이 **`undefined`일 때만** 쓰이고, 그때 **지연 평가**된다.
+
+### 배열 패턴: 인덱스가 아니라 이터레이터
+
+많이 오해하는 부분입니다. 배열 패턴은 `arr[0]`이 아니라 **이터러블 프로토콜**로 풀립니다.
+
+```js
+const [a, b] = source;
+// 개념적 변환
+const it = source[Symbol.iterator]();
+const a = it.next().value;
+const b = it.next().value;
+it.return?.(); // 다 소비하지 않았으면 닫는다
+```
+
+그래서 배열이 아니어도 `Set`, `Map`, 제너레이터, 문자열 모두 구조분해됩니다. 반대로 이터러블이 아닌 일반 객체는 `TypeError: x is not iterable`입니다.
+
+제너레이터에 쓰면 차이가 드러납니다.
+
+```js
+function* gen() { yield 1; yield 2; yield 3; console.log("done"); }
+const [x, y] = gen(); // 필요한 만큼만 next() 호출, 이후 return()으로 종료
+```
+
+필요한 개수만 소비하고 `return()`을 호출하므로 `finally` 정리 로직도 실행됩니다. 무한 시퀀스에서 앞 N개만 꺼내는 것도 가능합니다.
+
+### rest: 남은 것을 새로 만든다
+
+```js
+const { a, ...others } = obj;  // own enumerable 프로퍼티만 복사한 새 객체
+const [head, ...tail] = list;  // 이터레이터의 나머지를 배열로 수집
+```
+
+객체 rest는 **자기 소유(own) + 열거 가능** 프로퍼티만 얕게 복사합니다. 프로토타입의 메서드나 비열거 프로퍼티는 사라집니다. 클래스 인스턴스를 rest로 풀면 메서드가 없는 평범한 객체가 되는 이유입니다.
+
+## 실제로 언제 쓰는가
+
+**함수 인자: 호출부가 읽히는 옵션 객체**
+
+```tsx
+// src/components/RoomCard.tsx
+function RoomCard({ room, onSelect, showPrice = true }: Props) { ... }
+```
+
+props의 계약이 시그니처에 드러나고, 기본값이 한곳에 모입니다.
+
+**튜플 반환: 이름을 호출자가 정한다**
+
+```js
+const [state, setState] = useState(0); // 배열이라 이름을 자유롭게 붙인다
+```
+
+`useState`가 객체가 아니라 배열을 반환하는 이유입니다. 같은 훅을 여러 번 써도 `{ state, setState }`처럼 이름 충돌을 풀 필요가 없습니다.
+
+**변수 교환, 중첩 데이터 꺼내기**
+
+```js
+[a, b] = [b, a];
+const { data: { user: { id } } } = response;
+```
+
+## 흔한 오해와 함정
+
+### 1. 기본값은 `null`에 적용되지 않는다
+
+```js
+const { page = 1 } = { page: null };
+console.log(page); // null — undefined가 아니므로 기본값 무시
+```
+
+API 응답이 `null`을 주는 경우 `page ?? 1`을 따로 써야 합니다.
+
+### 2. 기본값은 지연 평가되고, 왼쪽에서 오른쪽으로 평가된다
+
+```js
+const { a = expensive(), b = a } = {}; // a가 필요할 때만 expensive() 호출
+```
+
+앞서 선언된 변수를 뒤 기본값에서 참조할 수 있지만, 순서가 뒤집히면 TDZ 에러입니다.
+
+```js
+const { b = a, a = 1 } = {}; // ReferenceError
+```
+
+### 3. 중첩 패턴은 경로 변수를 만들지 않는다
+
+```js
+// 수정 전
+const { user: { name } } = data;
+console.log(user); // ReferenceError — user는 선언되지 않음
+
+// 수정 후
+const { user, user: { name } } = data;
+```
+
+`user:`는 "여기를 더 파고들어라"는 뜻이지 변수 선언이 아닙니다. 또 중간 값이 `undefined`면 `TypeError`이므로, 불확실한 데이터는 `{ user: { name } = {} } = data`처럼 기본값을 걸거나 옵셔널 체이닝을 씁니다.
+
+### 4. 구조분해 대입은 괄호가 필요하다
+
+```js
+let a;
+({ a } = obj); // 괄호 없으면 { 가 블록으로 파싱된다
+```
+
+### 5. 렌더 중 구조분해의 비용
+
+React 렌더 함수 안의 구조분해 자체는 거의 공짜지만, **getter가 무거운 객체나 Proxy를 구조분해하면 사용 여부와 무관하게 모든 키에 접근**합니다. MobX, Valtio 같은 Proxy 기반 상태를 통째로 구조분해하면 구독 범위가 의도보다 넓어질 수 있습니다.
+
+## 정리
+
+구조분해의 핵심은 **"객체는 프로퍼티 접근, 배열은 이터레이터 소비로 풀리는 패턴 매칭"** 입니다.
+
+함수 인자의 계약을 드러내거나 튜플을 반환할 때는 적극 쓰고, `null` 방어나 깊은 중첩 경로에는 기본값 규칙(`undefined`만 대체)을 먼저 떠올려 보세요. 다음에 `Cannot destructure` 에러를 만나면 우변이 `null`인지부터 확인하면 됩니다.
