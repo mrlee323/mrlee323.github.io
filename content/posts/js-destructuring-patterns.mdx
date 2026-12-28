@@ -1,0 +1,149 @@
+---
+title: "JS: 구조분해할당, 문법 설탕 아래에서 일어나는 일"
+date: "2026-12-28"
+category: "typescript"
+excerpt: "구조분해할당은 단순한 축약 문법이 아니라 이터레이터 프로토콜과 프로퍼티 접근으로 풀리는 연산입니다. 내부 동작을 알면 기본값, null 에러, 성능 함정이 왜 생기는지 설명할 수 있습니다."
+tags: ["JavaScript", "구조분해할당", "이터레이터", "ES6"]
+readingTime: 7
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES5 시절에는 객체에서 값을 꺼내려면 이렇게 썼습니다.
+
+```javascript
+var host = config.server.host;
+var port = config.server.port;
+var tags = result[0];
+```
+
+문제는 길이만이 아니었습니다. **"어떤 모양의 데이터를 기대하는가"가 코드에 드러나지 않았습니다.** 함수 시그니처만 봐서는 인자 객체의 어떤 필드를 쓰는지 알 수 없었고, 옵션 객체 패턴(`function f(options)`)은 기본값 처리를 위해 `options = options || {}` 같은 방어 코드를 늘어놓게 만들었습니다.
+
+구조분해는 이 의도를 **패턴(pattern)** 으로 선언합니다. 대입의 좌변이 "값의 모양"을 서술하게 한 것이 핵심 설계입니다.
+
+> 좌변은 표현식이 아니라 패턴이다. 우변의 값이 그 패턴에 맞춰 해체된다.
+
+## 내부 동작 방식
+
+### 객체 패턴: 단순한 프로퍼티 접근
+
+```javascript
+const { host, port = 3000 } = config;
+```
+
+스펙상 이 코드는 대략 아래와 같이 풀립니다.
+
+```javascript
+const _tmp = config;            // RequireObjectCoercible(config)
+const host = _tmp.host;         // [[Get]]
+let port = _tmp.port;
+if (port === undefined) port = 3000;
+```
+
+두 가지가 중요합니다.
+
+1. 우변이 `null`/`undefined`면 `RequireObjectCoercible` 단계에서 즉시 TypeError가 납니다.
+2. 기본값은 값이 **`undefined`일 때만** 평가됩니다. `null`, `0`, `""`에는 적용되지 않습니다.
+
+기본값 표현식이 지연 평가(lazy)라는 점도 놓치기 쉽습니다. 필요할 때만 실행됩니다.
+
+### 배열 패턴: 인덱스가 아니라 이터레이터
+
+```javascript
+const [a, b] = new Set([1, 2, 3]);
+```
+
+배열 패턴은 `arr[0]`, `arr[1]`이 아니라 **`Symbol.iterator`를 호출해 `next()`를 필요한 횟수만큼** 부릅니다. 그래서 Set, Map, 제너레이터, 문자열에도 그대로 동작합니다.
+
+```javascript
+function* gen() { yield 1; yield 2; yield 3; console.log("done"); }
+const [x, y] = gen();   // next()는 2번만 호출, "done"은 출력되지 않음
+```
+
+패턴이 다 채워지면 이터레이터에 `return()`을 호출해 정리(close)합니다. 제너레이터의 `finally` 블록이 실행되는 이유가 이것입니다. 나머지(`...rest`)가 있으면 끝까지 소진합니다.
+
+### 중첩과 평가 순서
+
+중첩 패턴은 왼쪽에서 오른쪽, 바깥에서 안쪽 순서로 평가됩니다. 기본값 표현식은 앞에서 분해된 변수를 참조할 수 있습니다.
+
+```javascript
+const { a = 1, b = a + 1 } = {};   // a: 1, b: 2
+const { b = a + 1, a = 1 } = {};   // ReferenceError (TDZ)
+```
+
+선언된 변수는 TDZ 규칙을 그대로 따르기 때문에 순서가 의미를 가집니다.
+
+## 실제로 언제 쓰는가
+
+**함수 인자의 옵션 객체**가 가장 가치가 큽니다. 시그니처가 곧 문서가 됩니다.
+
+```typescript
+// src/features/search/fetchHotels.ts
+async function fetchHotels({
+  city,
+  checkIn,
+  nights = 1,
+  filters: { minPrice = 0, maxPrice = Infinity } = {},
+}: SearchParams) { /* ... */ }
+```
+
+여행 서비스에서 검색 파라미터는 선택값이 많습니다. 구조분해 + 기본값으로 "필수/선택"과 기본 정책을 한곳에 모을 수 있습니다.
+
+그 외 유용한 패턴은 다음과 같습니다.
+
+- 변수 교환: `[a, b] = [b, a]`
+- 튜플 반환 훅: `const [value, setValue] = useState()` — 배열을 쓰는 이유는 **호출하는 쪽이 이름을 자유롭게 붙이게** 하려는 설계입니다. 객체였다면 이름 충돌 때문에 매번 리네임해야 합니다.
+- 불필요한 필드 제외: `const { password, ...safeUser } = user`
+- 동적 키: `const { [key]: value } = obj`
+
+반대로 **쓰지 않는 편이 나은 경우**도 있습니다. 한 번만 쓰는 깊은 경로(`a.b.c.d`)를 억지로 4단 중첩 패턴으로 풀면 읽기 어렵습니다. 패턴이 한눈에 안 들어오면 점 표기법이 낫습니다.
+
+## 흔한 오해와 함정
+
+### 1. 기본값은 null에 적용되지 않는다
+
+```javascript
+// 수정 전: API가 null을 내려주면 기본값이 무시된다
+const { nickname = "게스트" } = { nickname: null };
+console.log(nickname); // null
+
+// 수정 후: 의도를 명시한다
+const { nickname: raw } = { nickname: null };
+const nickname = raw ?? "게스트";
+```
+
+백엔드 응답이 `null`을 쓰는 경우 기본값 문법은 방어막이 되지 못합니다.
+
+### 2. 중첩 패턴의 기본값을 빼먹으면 터진다
+
+```javascript
+// 수정 전
+const { filters: { minPrice } } = {};          // TypeError: undefined를 분해
+
+// 수정 후
+const { filters: { minPrice } = {} } = {};
+```
+
+`filters`가 `undefined`면 안쪽 패턴이 `undefined`를 분해하려다 실패합니다. 안쪽 패턴 뒤에 `= {}`를 붙여야 합니다.
+
+### 3. rest는 얕은 복사이고, 자기 소유 열거 가능 프로퍼티만 가져온다
+
+`...rest`는 깊은 복사가 아닙니다. 중첩 객체는 같은 참조를 공유합니다. 또한 프로토타입 체인의 프로퍼티와 non-enumerable 프로퍼티는 복사되지 않습니다. 클래스 인스턴스에 `...rest`를 쓰면 메서드가 사라지는 이유입니다.
+
+### 4. 선언 없는 객체 분해는 괄호가 필요하다
+
+```javascript
+let a, b;
+{ a, b } = obj;     // SyntaxError: 블록으로 해석됨
+({ a, b } = obj);   // OK
+```
+
+### 5. 렌더링 핫패스에서의 비용
+
+배열 패턴은 이터레이터 객체를 만듭니다. 엔진이 최적화해 주는 경우가 많지만, 초당 수만 번 호출되는 루프에서는 `arr[0]` 접근이 더 저렴할 수 있습니다. 측정 없이 피할 필요는 없지만, 알고 있어야 병목을 읽을 수 있습니다.
+
+## 정리
+
+구조분해할당의 핵심은 **"우변을 해체하는 패턴 선언이며, 객체는 프로퍼티 접근, 배열은 이터레이터 프로토콜로 동작한다"** 는 점입니다.
+
+함수 인자의 옵션 객체와 튜플 반환처럼 **데이터의 기대 모양을 시그니처에 드러내고 싶을 때** 쓰세요. 기본값은 `undefined`에만 적용된다는 사실만 기억해도 실무 버그의 절반은 막을 수 있습니다.
