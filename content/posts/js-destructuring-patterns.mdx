@@ -1,0 +1,184 @@
+---
+title: "JS: 구조분해할당, 문법 설탕 아래에서 일어나는 일"
+date: "2026-12-29"
+category: "typescript"
+excerpt: "구조분해할당은 단순한 축약 문법이 아니라 이터레이션 프로토콜과 프로퍼티 접근 규칙 위에서 동작합니다. 내부 동작을 알면 기본값, null 에러, 얕은 복사 같은 함정이 왜 생기는지 설명할 수 있습니다."
+tags: ["JavaScript", "구조분해할당", "이터러블", "기본값"]
+readingTime: 6
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES5 시절 API 응답을 다루는 코드는 이랬습니다.
+
+```javascript
+var city = response.data.hotel.address.city;
+var country = response.data.hotel.address.country;
+var name = response.data.hotel.name;
+```
+
+문제는 길이가 아니라 **"값을 꺼내는 의도"와 "값에 접근하는 경로"가 뒤섞인다**는 점입니다. 함수 인자에서도 마찬가지였습니다. `function search(options)` 안에서 `options.checkIn || today` 같은 기본값 처리를 줄줄이 늘어놓아야 했죠.
+
+구조분해할당은 "이 모양의 값에서 이 이름들을 꺼낸다"는 **선언적 패턴 매칭**을 문법으로 끌어올린 것입니다. 한 가지 오해부터 정리하면, 이것은 패턴 매칭이 아니라 **할당의 좌변에 쓰는 패턴**입니다. 매칭 실패라는 개념이 없고, 없는 값은 그냥 `undefined`가 됩니다.
+
+## 내부 동작 방식
+
+객체 패턴과 배열 패턴은 완전히 다른 메커니즘으로 동작합니다.
+
+### 객체 패턴: 프로퍼티 접근의 반복
+
+```javascript
+const { name, address: { city } } = hotel;
+```
+
+엔진은 이걸 대략 이렇게 처리합니다.
+
+```javascript
+// 개념적 변환 (실제 바이트코드는 다르다)
+if (hotel === null || hotel === undefined) throw new TypeError();
+const name = hotel.name;          // [[Get]]
+const city = hotel.address.city;  // 중첩이면 address에 또 [[Get]]
+```
+
+핵심은 **일반적인 프로퍼티 `[[Get]]`** 이라는 점입니다. 그래서 getter가 있으면 실행되고, 프로토타입 체인에 있는 프로퍼티도 읽힙니다. 우변이 원시값이어도 래퍼 객체로 변환되어 읽히므로 `const { length } = "abc"`는 3이 됩니다.
+
+단, `null`과 `undefined`는 변환 자체가 불가능해서 즉시 `TypeError`가 납니다. 이게 흔히 보는 `Cannot destructure property 'x' of undefined` 에러의 정체입니다.
+
+### 배열 패턴: 이터레이션 프로토콜
+
+```javascript
+const [first, second] = hotels;
+```
+
+이건 인덱스 접근(`hotels[0]`)이 **아닙니다**. 우변의 `[Symbol.iterator]()`를 호출해 이터레이터를 얻고, 패턴의 요소 수만큼 `next()`를 호출합니다.
+
+```javascript
+// 개념적 변환
+const it = hotels[Symbol.iterator]();
+const first = it.next().value;
+const second = it.next().value;
+it.return?.(); // 이터레이터가 안 끝났다면 정리
+```
+
+그래서 배열뿐 아니라 `Set`, `Map`, 제너레이터, 문자열 모두에 동작합니다. 반대로 이터러블이 아닌 일반 객체에 쓰면 `TypeError: object is not iterable`이 납니다.
+
+제너레이터에 쓰면 차이가 드러납니다.
+
+```javascript
+function* ids() {
+  console.log("a"); yield 1;
+  console.log("b"); yield 2;
+  console.log("c"); yield 3;
+}
+const [x] = ids(); // "a"만 출력. 한 번만 next() 호출 후 return()
+```
+
+필요한 만큼만 소비하고 `return()`으로 정리합니다. 무한 시퀀스에서도 앞부분만 안전하게 꺼낼 수 있는 이유입니다.
+
+### 기본값은 "undefined일 때만" 평가된다
+
+```javascript
+const { page = 1, size = expensive() } = query;
+```
+
+기본값은 두 가지 성질을 가집니다.
+
+1. 값이 **정확히 `undefined`일 때만** 적용됩니다. `null`, `0`, `""`, `false`는 그대로 통과합니다.
+2. 기본값 표현식은 **필요할 때만 지연 평가**됩니다. `size`가 있으면 `expensive()`는 호출되지 않습니다.
+
+## 실제로 언제 쓰는가
+
+**함수 인자에서 옵션 객체 받기**
+
+```typescript
+// src/features/search/searchHotels.ts
+function searchHotels({ city, checkIn, nights = 1, guests = 2 }: SearchOptions) {
+  // ...
+}
+```
+
+인자 이름이 곧 문서가 되고, 호출 순서를 외울 필요가 없습니다. 인자가 4개를 넘어가면 위치 인자보다 이쪽이 안전합니다.
+
+**나머지 프로퍼티 분리 (rest)**
+
+```tsx
+// src/components/Button.tsx
+function Button({ variant, ...rest }: ButtonProps) {
+  return <button className={styles[variant]} {...rest} />;
+}
+```
+
+내가 쓸 props만 꺼내고 나머지를 DOM으로 흘려보내는 패턴은 React 컴포넌트에서 가장 흔합니다.
+
+**변수 교환, 다중 반환**
+
+```javascript
+[a, b] = [b, a];
+const [state, setState] = useState(0); // 튜플 반환
+```
+
+`useState`가 객체가 아니라 배열을 반환하는 이유도 여기에 있습니다. 배열 패턴은 **이름을 호출하는 쪽이 정하기** 때문에, 같은 훅을 여러 번 써도 이름 충돌 없이 `[open, setOpen]`, `[count, setCount]`로 받을 수 있습니다.
+
+**쓰지 않는 편이 나은 경우**
+
+- 깊이 3단계 이상의 중첩 패턴. 한 줄에 경로와 기본값이 섞이면 가독성이 원래 코드보다 나빠집니다.
+- 한 번만 쓰는 값. `data.id` 한 번 쓰려고 분해할 필요는 없습니다.
+
+## 흔한 오해와 함정
+
+### 1. `null`에는 기본값이 적용되지 않는다
+
+```javascript
+// 수정 전: API가 null을 내려주면 기본값이 무시된다
+const { nickname = "게스트" } = { nickname: null };
+console.log(nickname); // null
+
+// 수정 후: null도 대체하고 싶다면 ??를 사용
+const { nickname: raw } = user;
+const nickname = raw ?? "게스트";
+```
+
+서버 응답은 "없음"을 `null`로 표현하는 경우가 많아서, 기본값 문법만 믿으면 화면에 `null`이 그대로 렌더링됩니다.
+
+### 2. 우변이 undefined면 중첩 패턴 전체가 터진다
+
+```javascript
+// 수정 전
+const { address: { city } } = hotel; // address가 없으면 TypeError
+
+// 수정 후: 중간 단계에 빈 객체 기본값
+const { address: { city } = {} } = hotel;
+```
+
+여기서 `address`라는 **변수는 만들어지지 않습니다.** 중첩 패턴의 `address:`는 경로일 뿐 바인딩이 아닙니다. `address`도 필요하면 `address, address: { city }`처럼 따로 써야 합니다.
+
+### 3. 얕은 복사다
+
+```javascript
+const { options } = config;
+options.debug = true; // config.options도 바뀐다
+```
+
+구조분해는 값을 **복사**하는 게 아니라 같은 참조를 새 이름에 연결합니다. 객체를 꺼내 수정하면 원본이 바뀝니다. rest(`...rest`)로 만든 객체 역시 새 객체지만 내부 값은 얕게 복사됩니다.
+
+### 4. 선언 없이 객체 패턴을 쓰면 블록으로 해석된다
+
+```javascript
+let a;
+{ a } = obj;    // SyntaxError: 블록문으로 파싱됨
+({ a } = obj);  // 괄호로 감싸 표현식으로 만든다
+```
+
+### 5. 매 렌더마다 새 객체를 만드는 기본값
+
+```tsx
+function List({ items = [] }) { /* ... */ }
+```
+
+`items`가 없을 때마다 **새 배열**이 만들어집니다. 이 값을 `useEffect` 의존성 배열에 넣으면 렌더마다 참조가 달라져 이펙트가 매번 실행됩니다. 이런 기본값은 모듈 스코프 상수(`const EMPTY = []`)로 빼는 것이 안전합니다.
+
+## 정리
+
+구조분해할당의 핵심은 **"객체는 프로퍼티 `[[Get]]`, 배열은 이터레이션 프로토콜"** 이라는 두 갈래 동작입니다.
+
+옵션 객체 인자, props 분리, 튜플 반환처럼 **꺼내는 의도가 이름으로 드러날 때** 쓰고, 중첩이 깊어지거나 `null` 가능성이 있는 데이터라면 분해 전에 한 번 정규화하세요. 다음에 `Cannot destructure` 에러를 만나면, 우변이 `null`/`undefined`가 되는 지점부터 거슬러 올라가 보면 됩니다.
