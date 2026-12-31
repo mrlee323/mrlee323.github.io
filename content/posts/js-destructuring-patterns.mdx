@@ -1,0 +1,177 @@
+---
+title: "JS: 구조분해할당 — 문법 설탕 아래에서 일어나는 일"
+date: "2026-12-31"
+category: "typescript"
+excerpt: "구조분해할당은 '값을 편하게 꺼내는 문법'이 아니라 이터러블 프로토콜과 프로퍼티 접근, 기본값 평가 순서가 한 줄에 압축된 것입니다. 내부 동작 순서를 알면 null 에러와 기본값 함정이 왜 생기는지 설명됩니다."
+tags: ["JavaScript", "구조분해할당", "Iterator", "기본값"]
+readingTime: 7
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES5 시절에는 객체에서 값 몇 개를 꺼내는 것도 장황했습니다.
+
+```javascript
+var host = config.server.host;
+var port = config.server.port;
+var first = list[0];
+var second = list[1];
+```
+
+문제는 길이만이 아닙니다. **"어떤 모양의 데이터를 기대하는가"가 코드에 드러나지 않습니다.** 구조분해는 선언부에 데이터의 기대 형태를 그대로 써서, 읽는 사람이 함수 시그니처만 보고도 입력 구조를 알 수 있게 합니다.
+
+> 구조분해는 대입이 아니라 "패턴 매칭에 가까운 대입"입니다.
+
+그리고 이 편의성 아래에는 객체와 배열이 **완전히 다른 메커니즘**으로 풀린다는 사실이 숨어 있습니다.
+
+## 내부 동작 방식
+
+### 객체 패턴: 프로퍼티 접근
+
+```javascript
+const { a, b: renamed, c = 10 } = obj;
+```
+
+엔진은 대략 이렇게 처리합니다.
+
+```javascript
+// 개념적 변환
+const a = obj.a;
+const renamed = obj.b;
+let _c = obj.c;
+const c = _c === undefined ? 10 : _c;
+```
+
+핵심은 두 가지입니다.
+
+1. 우변은 먼저 `ToObject`로 변환됩니다. `null`과 `undefined`는 변환이 불가능해 **TypeError**가 납니다.
+2. 프로퍼티는 `[[Get]]`으로 읽으므로 **getter가 실행되고, 프로토타입 체인도 탐색**됩니다. 원시값도 래퍼 객체로 감싸져 `const { length } = "abc"`가 동작합니다.
+
+### 배열 패턴: 이터레이션 프로토콜
+
+배열 구조분해는 인덱스 접근이 아닙니다.
+
+```javascript
+const [x, y] = iterable;
+```
+
+```
+iterable[Symbol.iterator]() 호출
+   ↓
+iterator.next() → x
+iterator.next() → y
+   ↓
+남았다면 iterator.return() 호출 (닫기)
+```
+
+그래서 배열이 아닌 `Set`, `Map`, 제너레이터, 문자열에도 똑같이 동작합니다.
+
+```javascript
+function* gen() {
+  console.log("1");
+  yield 1;
+  console.log("2");
+  yield 2;
+  console.log("3");
+  yield 3;
+}
+
+const [first, second] = gen(); // 1, 2 까지만 출력. 3은 실행되지 않음
+```
+
+패턴이 필요한 만큼만 `next()`를 호출하고 `return()`으로 닫기 때문에, 무한 제너레이터도 구조분해할 수 있습니다. 반대로 `const { 0: a } = set`은 되지만 `const [a] = {0: "x"}`는 이터러블이 아니라서 실패합니다.
+
+### 기본값은 "지연 평가"된다
+
+기본값 표현식은 **해당 값이 `undefined`일 때만, 그 순간에** 평가됩니다.
+
+```javascript
+const { a = expensive() } = { a: 1 }; // expensive() 호출 안 됨
+```
+
+또 왼쪽에서 오른쪽으로 순서대로 평가되므로 앞 변수를 뒤 기본값에서 참조할 수 있습니다.
+
+```javascript
+const { w = 10, h = w * 2 } = {}; // h === 20
+```
+
+## 실제로 언제 쓰는가
+
+**함수 파라미터에서 옵션 객체를 받을 때**가 가장 가치가 큽니다.
+
+```javascript
+// src/shared/api/searchHotels.ts
+function searchHotels({ city, checkIn, checkOut, guests = 2, sort = "price" }) {
+  // 호출부에서 인자 순서를 외울 필요가 없다
+}
+```
+
+위치 기반 인자 5개보다 이름 기반 인자 하나가 호출부에서 훨씬 안전합니다. 인자가 추가되어도 기존 호출이 깨지지 않습니다.
+
+그 밖에 쓰기 좋은 곳입니다.
+
+- React에서 `const [state, setState] = useState()` 같은 튜플 반환 — 이름을 호출자가 정하므로 **배열 패턴**이 맞고, 이름이 고정되는 값은 **객체 패턴**이 맞습니다.
+- 값 교환: `[a, b] = [b, a]`
+- rest로 특정 키 제외: `const { password, ...safeUser } = user`
+
+**쓰지 않아도 되는 경우:** 중첩이 3단계 이상 들어가 패턴 자체가 읽기 어려워질 때, 값을 한 번만 쓰는데 굳이 분해할 때입니다.
+
+## 흔한 오해와 함정
+
+### 1. 기본값은 null에 적용되지 않는다
+
+```javascript
+// 수정 전: 서버가 null을 내려주면 기본값이 안 먹는다
+const { nickname = "익명" } = { nickname: null };
+console.log(nickname); // null
+
+// 수정 후: null도 대체하려면 ?? 사용
+const { nickname: raw } = { nickname: null };
+const nickname2 = raw ?? "익명";
+```
+
+기본값은 오직 `undefined`에만 반응합니다. API 응답처럼 `null`이 섞이는 데이터에서 가장 많이 터지는 지점입니다.
+
+### 2. 중첩 분해는 중간 단계가 없으면 터진다
+
+```javascript
+// 수정 전
+const { user: { profile: { name } } } = data; // data.user가 없으면 TypeError
+
+// 수정 후
+const { user: { profile: { name } = {} } = {} } = data;
+// 또는 옵셔널 체이닝
+const name2 = data.user?.profile?.name;
+```
+
+위에서 보듯 중첩 구조분해에 기본값을 겹겹이 붙이면 오히려 읽기 어렵습니다. 깊은 경로는 옵셔널 체이닝이 낫습니다.
+
+### 3. 분해는 복사가 아니라 참조 복사다
+
+```javascript
+const { list } = state;
+list.push(1); // state.list도 바뀐다
+```
+
+분해한 값이 객체라면 같은 참조입니다. 불변성이 필요한 코드에서 "새 변수니까 안전하다"고 착각하기 쉽습니다.
+
+### 4. 선언 없는 객체 분해는 괄호가 필요하다
+
+```javascript
+let a;
+({ a } = obj); // 괄호 필수. 없으면 { }가 블록문으로 파싱된다
+```
+
+### 5. 파라미터 분해 + 기본값은 두 겹이다
+
+```javascript
+function f({ a = 1 } = {}) {}
+```
+
+바깥 `= {}`는 **인자 자체가 없을 때**, 안쪽 `a = 1`은 **프로퍼티가 없을 때**를 담당합니다. 바깥 기본값을 빼먹으면 `f()` 호출이 `undefined`를 분해하려다 TypeError가 납니다.
+
+## 정리
+
+구조분해의 핵심은 **"객체는 프로퍼티 접근, 배열은 이터레이터 소비"** 라는 서로 다른 메커니즘을 같은 모양의 문법으로 감춘 것입니다.
+
+옵션 객체와 튜플 반환처럼 데이터 형태를 선언부에 드러내고 싶을 때 쓰고, `null`이 섞이거나 경로가 깊을 때는 `??`와 `?.`로 의도를 분리하세요. 다음에 TypeError를 만나면 "우변이 `null`/`undefined`이거나 이터러블이 아닌가?"부터 확인해 보시길 권합니다.
