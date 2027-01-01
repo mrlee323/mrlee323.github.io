@@ -1,0 +1,139 @@
+---
+title: "JS: 구조분해할당 — 문법 설탕 아래에서 실제로 일어나는 일"
+date: "2027-01-01"
+category: "typescript"
+excerpt: "구조분해할당은 '짧게 꺼내 쓰는 문법'이 아니라 이터러블 프로토콜과 프로퍼티 접근을 패턴으로 선언하는 장치입니다. 기본값이 평가되는 시점, 배열 구조분해가 이터레이터를 소비하는 방식, null/undefined에서 터지는 이유를 내부 동작으로 풀어봅니다."
+tags: ["JavaScript", "Destructuring", "Iterator", "ES6"]
+readingTime: 7
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES5에서 객체나 배열에서 값을 꺼내 쓰려면 꺼내는 코드가 로직을 덮었습니다.
+
+```js
+// ES5
+var host = config.server.host;
+var port = config.server.port;
+var first = list[0];
+var second = list[1];
+```
+
+문제는 길이만이 아닙니다. **"이 값이 어떤 모양이어야 하는가"라는 기대가 코드 곳곳에 흩어진다**는 점입니다. 구조분해할당은 이 기대를 왼쪽에 **패턴**으로 선언합니다. 오른쪽 값의 모양과 왼쪽 패턴을 맞대어 바인딩하는 것, 그게 본질입니다.
+
+> 구조분해는 "꺼내는 문법"이 아니라 "모양을 선언하고 바인딩하는 문법"입니다.
+
+## 내부 동작 방식
+
+### 객체 패턴: 결국 프로퍼티 get
+
+`const { a, b: { c } } = obj`는 대략 아래와 같이 풀립니다.
+
+```js
+// 개념적 디슈거링
+if (obj === null || obj === undefined) throw new TypeError();
+const a = obj.a;
+const _tmp = obj.b;          // b를 먼저 꺼낸 뒤
+if (_tmp == null) throw new TypeError(); // 중첩 패턴이 다시 검사
+const c = _tmp.c;
+```
+
+핵심은 두 가지입니다.
+
+1. 일반 `[[Get]]`이므로 **getter도 실행되고, 프로토타입 체인도 탑니다.** 자기 프로퍼티만 꺼내는 게 아닙니다.
+2. 오른쪽이 `null`/`undefined`면 **패턴이 비어 있어도(`const {} = null`) TypeError**가 납니다. 스펙이 먼저 `RequireObjectCoercible`을 호출하기 때문입니다.
+
+### 배열 패턴: 인덱스가 아니라 이터레이터
+
+많은 개발자가 `const [a, b] = arr`를 `arr[0]`, `arr[1]`로 생각하지만 실제로는 다릅니다.
+
+```js
+// 개념적 디슈거링
+const it = arr[Symbol.iterator]();
+const a = it.next().value;
+const b = it.next().value;
+it.return?.(); // 패턴이 끝났는데 이터레이터가 done이 아니면 정리 호출
+```
+
+그래서 배열이 아니어도 **이터러블이면 전부 됩니다.** `Set`, `Map`, 문자열, 제너레이터 모두 가능합니다.
+
+```js
+function* nums() { yield 1; yield 2; yield 3; console.log("끝까지 안 감"); }
+const [x, y] = nums(); // 두 번만 next() 후 return() 호출 → 제너레이터 종료
+```
+
+반대로 **이터러블이 아닌 객체에 배열 패턴을 쓰면 TypeError**(`is not iterable`)입니다. 유사 배열(`{0:'a', length:1}`)도 안 됩니다. 인덱스 접근이 아니기 때문입니다.
+
+### 기본값은 '그 순간' 평가된다
+
+기본값은 값이 **정확히 `undefined`일 때만**, **꺼내는 시점에** 평가됩니다.
+
+```js
+let n = 0;
+const next = () => ++n;
+
+const { a = next(), b = next() } = { a: 10 };
+// a는 10, next()는 b에서 한 번만 호출 → b === 1
+```
+
+- `null`은 기본값을 발동시키지 않습니다. (`const { x = 1 } = { x: null }` → `null`)
+- 왼쪽부터 순서대로 평가되므로 **앞에서 선언한 변수를 뒤 기본값에서 참조할 수 있습니다.** `const [a, b = a * 2] = [3]`
+- 기본값 표현식은 lazy라 비싼 계산을 넣어도 값이 있으면 실행되지 않습니다.
+
+## 실제로 언제 쓰는가
+
+**적합한 경우**
+- 함수 파라미터에서 옵션 객체를 받을 때. 기본값과 필수 모양을 시그니처에 드러낼 수 있습니다.
+- `useState`처럼 튜플을 반환하는 API. 이름을 호출부가 정합니다.
+- 객체에서 일부만 제외하고 나머지를 넘길 때(`const { onClick, ...rest } = props`).
+
+```jsx
+// 옵션 객체 + 기본값: 호출부 모양이 시그니처에 문서화된다
+function SearchForm({ keyword = "", onSubmit, filters: { region = "KR" } = {} }) {
+  // ...
+}
+```
+
+**쓰지 않아도 되는 경우**
+- 값을 한 번만 쓰는데 패턴이 더 길어질 때.
+- 깊게 중첩되어 패턴 자체가 읽기 어려울 때. 중간 변수가 낫습니다.
+
+## 흔한 오해와 함정
+
+### 1. 중첩 패턴의 기본값은 한 단계 위에 붙여야 한다
+
+```js
+// 수정 전: user.address가 없으면 TypeError
+const { address: { city } } = user;
+
+// 수정 후: address에 기본값을 줘서 안쪽 패턴이 항상 객체를 받게 한다
+const { address: { city } = {} } = user;
+```
+
+단, `address: null`이면 기본값이 발동하지 않아 여전히 터집니다. API 응답이 `null`을 섞어 준다면 구조분해 대신 옵셔널 체이닝이 안전합니다.
+
+### 2. 얕은 복사일 뿐이다
+
+rest(`...rest`)로 만든 객체도, 꺼낸 중첩 객체도 **참조 복사**입니다. `const { settings } = state; settings.theme = "dark"`는 원본을 바꿉니다.
+
+### 3. 기존 변수에 할당할 때의 괄호
+
+```js
+let a, b;
+{ a, b } = obj;    // SyntaxError: 블록 문으로 파싱된다
+({ a, b } = obj);  // OK
+```
+
+### 4. 배열 rest 이후는 쓸 수 없다
+
+`const [first, ...rest, last] = arr`는 문법 오류입니다. rest는 이터레이터를 끝까지 소진해야 하므로 뒤에 올 수 없습니다.
+
+### 5. 배열 구조분해는 생각보다 비싸다
+
+이터레이터 객체를 만들고 `next()`를 호출하므로, **핫 패스(렌더 루프, 대용량 반복)에서 2원소 튜플을 대량 생성·분해**하면 인덱스 접근보다 느립니다. 대부분의 앱에서는 무시해도 되지만, 엔진이 최적화하지 못하는 경우(패치된 `Array.prototype[Symbol.iterator]` 등)도 있다는 점은 알아둘 만합니다.
+
+## 정리
+
+구조분해할당의 핵심은 **"값의 모양을 왼쪽에 선언하고, 객체는 프로퍼티 get으로, 배열은 이터레이터 소비로 바인딩한다"** 입니다.
+
+옵션 객체나 튜플 반환처럼 모양 자체가 계약인 곳에 쓰면 좋고, `null`이 섞일 수 있는 깊은 중첩에는 기본값의 발동 조건(`undefined`만)을 먼저 떠올려 보세요.
