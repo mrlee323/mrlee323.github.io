@@ -1,0 +1,141 @@
+---
+title: "JS: 구조분해할당은 문법 설탕이 아니다"
+date: "2027-01-02"
+category: "typescript"
+excerpt: "구조분해할당은 프로퍼티 접근 코드를 줄이려고 만든 문법이 아니라, 이터레이션 프로토콜과 기본값 평가 규칙 위에서 동작하는 '패턴 매칭'이다. 내부 동작을 알면 기본값, 중첩, 이터러블 함정이 한 번에 정리된다."
+tags: ["JavaScript", "구조분해할당", "이터레이터", "기본값"]
+readingTime: 7
+---
+
+## 구조분해할당이 존재하는 이유
+
+ES5 시절의 함수 인자 처리는 이랬습니다.
+
+```javascript
+function createBooking(options) {
+  var hotelId = options.hotelId;
+  var checkIn = options.checkIn;
+  var guests = options.guests !== undefined ? options.guests : 2;
+  // ...
+}
+```
+
+문제는 단순히 길다는 게 아닙니다. **함수가 어떤 입력 모양을 기대하는지가 시그니처에 드러나지 않습니다.** 본문을 끝까지 읽어야 `options`에 무엇이 필요한지 알 수 있습니다.
+
+구조분해는 이 "기대하는 모양"을 선언부에 끌어올립니다.
+
+```javascript
+function createBooking({ hotelId, checkIn, guests = 2 }) {}
+```
+
+> 구조분해는 값을 꺼내는 문법이 아니라, **값의 모양을 선언하는 패턴**입니다.
+
+## 내부 동작 방식
+
+### 객체 패턴: 단순한 프로퍼티 읽기
+
+`const { a, b } = obj`는 대략 다음과 같이 풀립니다.
+
+```javascript
+const _tmp = obj;         // null/undefined면 여기서 TypeError
+const a = _tmp.a;         // [[Get]] 호출
+const b = _tmp.b;
+```
+
+핵심은 **`[[Get]]`이 실제로 호출된다**는 점입니다. getter나 Proxy가 있으면 그대로 실행됩니다. 또한 우변이 원시값이어도 동작합니다. `const { length } = "hello"`가 되는 이유는 `ToObject`로 박싱되기 때문이고, `null`과 `undefined`만 박싱이 안 되어 에러가 납니다.
+
+### 배열 패턴: 인덱스가 아니라 이터레이터
+
+많은 분이 `const [a, b] = arr`를 `arr[0]`, `arr[1]`로 알고 있지만 실제로는 다릅니다.
+
+```javascript
+const it = arr[Symbol.iterator]();
+const a = it.next().value;
+const b = it.next().value;
+// 패턴이 끝나면 it.return?.() 호출 (아직 done이 아닐 때)
+```
+
+그래서 배열뿐 아니라 `Set`, `Map`, 제너레이터, 문자열 모두 배열 패턴으로 분해됩니다. 반대로 **이터러블이 아닌 일반 객체는 `[a] = {0: 1}` 처럼 쓰면 TypeError**입니다. 인덱스 접근이 아니기 때문입니다.
+
+또 하나, 패턴이 필요한 만큼만 `next()`를 호출하고 멈추기 때문에 무한 제너레이터도 분해할 수 있습니다.
+
+```javascript
+function* ids() { let i = 0; while (true) yield i++; }
+const [first, second] = ids(); // 0, 1 — 무한 루프 아님
+```
+
+### 기본값은 "undefined일 때만, 그리고 필요할 때만" 평가된다
+
+```javascript
+const { price = getDefaultPrice() } = data;
+```
+
+기본값 표현식은 해당 값이 **정확히 `undefined`일 때만** 평가됩니다. `null`, `0`, `""`, `false`는 기본값을 트리거하지 않습니다. 평가도 지연(lazy)되므로 값이 있으면 `getDefaultPrice()`는 호출조차 되지 않습니다.
+
+## 실제로 언제 쓰는가
+
+**적합한 경우**
+
+- 옵션 객체를 받는 함수 시그니처 (입력 계약을 선언부에 드러낼 때)
+- React `props` 분해, `useState` 같은 튜플 반환
+- 이터러블에서 앞쪽 몇 개만 꺼낼 때
+
+```javascript
+const [state, setState] = useState(0); // 배열 패턴 = 이터레이터 프로토콜
+```
+
+**쓰지 않아도 되는 경우**
+
+- 한 번만 쓰는 값 하나 (`const id = user.id`가 더 읽기 쉽습니다)
+- 3단계 이상 중첩된 패턴 (패턴이 코드보다 읽기 어려워집니다)
+
+## 흔한 오해와 함정
+
+### 1. `null`에는 기본값이 적용되지 않는다
+
+API 응답에서 가장 자주 터지는 버그입니다.
+
+```javascript
+// 수정 전: guests가 null로 오면 그대로 null
+const { guests = 2 } = { guests: null };
+console.log(guests); // null
+
+// 수정 후: null까지 처리하려면 ?? 를 별도로
+const { guests: raw } = { guests: null };
+const guests2 = raw ?? 2; // 2
+```
+
+### 2. 중첩 패턴은 경로를 변수로 만들지 않는다
+
+```javascript
+const { user: { name } } = data;
+console.log(user); // ReferenceError — user는 선언되지 않음
+```
+
+`user`는 "이 경로를 따라가라"는 표시일 뿐입니다. 그런데 `data.user`가 `undefined`면 중첩 분해에서 TypeError가 납니다. 기본값 `= {}`를 중첩마다 붙이면 방어는 되지만 가독성이 급격히 나빠집니다.
+
+### 3. 기본값은 왼쪽에서 오른쪽으로 평가된다
+
+```javascript
+const { a = 1, b = a + 1 } = {}; // b = 2, 가능
+const { c = d, d = 1 } = {};      // TDZ ReferenceError
+```
+
+패턴 안에서도 `let`/`const`의 TDZ 규칙이 그대로 적용됩니다.
+
+### 4. 할당 분해는 괄호가 필요하다
+
+```javascript
+let a, b;
+({ a, b } = obj);  // 괄호 없으면 { 가 블록문으로 파싱됨
+```
+
+### 5. rest는 얕은 복사이며 own enumerable만 담는다
+
+`const { x, ...rest } = obj`의 `rest`는 **자기 자신의 열거 가능한 프로퍼티만** 복사한 새 객체입니다. 프로토타입 체인의 프로퍼티나 non-enumerable 프로퍼티는 빠지고, 중첩 객체는 참조가 공유됩니다.
+
+## 정리
+
+구조분해할당의 핵심은 **"값을 꺼내는 문법이 아니라 입력의 모양을 선언하는 패턴"** 입니다. 객체 패턴은 `[[Get]]`, 배열 패턴은 이터레이터 프로토콜 위에서 동작하고, 기본값은 `undefined`일 때만 지연 평가됩니다.
+
+함수 인자나 튜플 반환처럼 "기대하는 모양"을 드러내고 싶을 때 쓰고, 단순 값 하나에는 점 표기법을 쓰세요. 다음에 `null` 때문에 기본값이 안 먹는 버그를 만나면, 패턴이 아니라 `??`가 필요한 자리인지 먼저 확인해 보세요.
